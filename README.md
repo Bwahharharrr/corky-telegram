@@ -14,6 +14,8 @@ corky install
 
 The `./install.sh` wrapper runs the same command. Corky builds the release with Cargo's cache and installs the executable at `/usr/local/bin/corky-telegram`. Run the command again to deploy source changes.
 
+Rustup selects the version in `rust-toolchain.toml` for this checkout. The first build can download the compiler and dependencies. Later qube starts use the installed executable.
+
 On a systemd AppVM where QubesDB reports `AppVM` and `rw-only`, Corky writes the service unit to `/usr/local/lib/systemd/system` and checks the executable boot hook at `/rw/config/rc.local.d/corky-telegram.rc`. Reinstallation repairs a missing or outdated hook. Each qube start runs the installed binary. Preview an installation with `corky install --dry-run`. [QubesDB guest settings](https://doc.qubes-os.org/en/latest/developer/debugging/vm-interface.html#keys-exposed-by-dom0-to-vm) · [Qubes startup scripts](https://doc.qubes-os.org/en/latest/user/advanced-topics/config-files.html#qubes-specific-vm-config-files)
 
 ## Uninstallation
@@ -25,6 +27,19 @@ corky uninstall
 The `./uninstall.sh` wrapper runs the same command. Uninstall stops and disables the service, then removes the installed binary, its service unit and its Qubes boot hook. Your bot configuration and delivery receipts stay in your home directory.
 
 ## Service Management
+
+The bot retries startup if its configuration or receipt file is temporarily unavailable. Telegram polling and the ZMQ connection recover independently. An unexpected dispatcher or listener exit causes a failure exit so a service manager can restart the process. A normal systemd stop gives pending messages and partial albums up to 20 seconds to finish.
+
+For continuous restart on this Qubes AppVM, the local systemd drop-in at `/usr/local/lib/systemd/system/corky-telegram.service.d/50-restart.conf` contains the settings below. It survives qube restarts and reinstalls. An explicit `systemctl stop` still stops the service.
+
+```ini
+[Unit]
+StartLimitIntervalSec=0
+
+[Service]
+Restart=always
+RestartSec=5s
+```
 
 ### User-Level Service
 
@@ -42,10 +57,6 @@ systemctl --user stop corky-telegram.service
 
 # Restart service
 systemctl --user restart corky-telegram.service
-
-# Reload service configuration
-systemctl --user daemon-reload
-systemctl --user reload corky-telegram.service
 
 # View logs (follow mode)
 journalctl --user -u corky-telegram.service -f
@@ -73,10 +84,6 @@ sudo systemctl stop corky-telegram.service
 
 # Restart service
 sudo systemctl restart corky-telegram.service
-
-# Reload service configuration
-sudo systemctl daemon-reload
-sudo systemctl reload corky-telegram.service
 
 # View logs (follow mode)
 sudo journalctl -u corky-telegram.service -f
@@ -108,6 +115,22 @@ The bot uses ZMQ for inter-process communication with the following characterist
 - If neither `chat_id` nor `subscriber_list` is specified, the message will be sent to the owner's chat ID
 
 For examples of how to send different types of messages to the bot, see the included `test.py` script. This script demonstrates sending messages to specific chat IDs, subscriber lists, and more.
+
+Run the optional sender with its pinned PyZMQ dependency in a project virtual environment.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python test.py --help
+```
+
+Once the environment exists, `./test.py` also uses it when launched from the system Python.
+
+The bridge expects a separately running broker at `telegram.zmq_endpoint` (default `tcp://127.0.0.1:6565`). Telegram commands work while the broker is offline. The sender reports submission to the broker. To confirm delivery, include a stable `delivery_id` on a single text message and wait for its `delivery_ack`. Retry an unacknowledged message with the same ID and content.
+
+ZMQ frames can be up to 128 KiB. The bridge processes up to 16 deliveries concurrently. When all 256 partial-album slots are occupied, the bot sends photos for new albums individually.
+
+The bot keeps acknowledged deliveries in `~/.corky/telegram-delivery-receipts.jsonl` by default. It builds a temporary disk-backed index when it starts. Keep space available on the receipt volume as the history grows. A crash between Telegram accepting a message and the local receipt reaching disk can still produce a duplicate on replay. Fire-and-forget sends and partial photo albums are held in memory.
 
 ## Configuration
 

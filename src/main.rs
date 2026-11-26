@@ -1,14 +1,25 @@
-use teloxide::{prelude::*, types::{InputFile, InputMedia, InputMediaPhoto}};
-use serde::{Deserialize, Serialize};
-use log::{error, info, warn, trace, Level, LevelFilter, Metadata, Record};
 use chrono::Local;
-use std::{fs, path::{Path, PathBuf}, collections::{HashMap, BTreeMap}, thread};
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use log::{error, info, warn, Level, LevelFilter, Metadata, Record};
+use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::{signal, sync::{mpsc, Mutex, Notify}, time};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::{Path, PathBuf},
+    thread,
+};
+use teloxide::{
+    prelude::*,
+    types::{InputFile, InputMedia, InputMediaPhoto},
+};
+use tokio::{
+    signal,
+    sync::{mpsc, Mutex},
+    time,
+};
 
 /// Safely truncate a string to at most `max_chars` characters,
 /// never splitting a multi-byte UTF-8 character.
@@ -49,13 +60,24 @@ mod config {
     impl AppConfig {
         /// Load configuration from ~/.corky/config.toml
         pub fn load() -> Result<Self, String> {
-            let home = dirs::home_dir()
-                .ok_or_else(|| "Unable to determine home directory".to_string())?;
+            let home =
+                dirs::home_dir().ok_or_else(|| "Unable to determine home directory".to_string())?;
             let config_path = home.join(".corky").join("config.toml");
             let contents = fs::read_to_string(&config_path)
                 .map_err(|e| format!("Failed to read {}: {}", config_path.display(), e))?;
-            toml::from_str(&contents)
-                .map_err(|e| format!("Failed to parse config TOML: {}", e))
+            toml::from_str(&contents).map_err(|e| {
+                // TOML diagnostics can include the original token or its value.
+                let at = e.span().map_or(0, |span| span.start);
+                let line = contents.as_bytes()[..at.min(contents.len())]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
+                format!(
+                    "Invalid config TOML or [telegram] settings in {} at line {line}",
+                    config_path.display()
+                )
+            })
         }
     }
 }
@@ -66,7 +88,10 @@ mod commands {
 
     /// Supported bot commands
     #[derive(BotCommands, Clone, Debug)]
-    #[command(rename_rule = "lowercase", description = "These commands are supported:")]
+    #[command(
+        rename_rule = "lowercase",
+        description = "These commands are supported:"
+    )]
     pub enum Command {
         #[command(description = "Display this chat's ID.")]
         Id,
@@ -75,17 +100,17 @@ mod commands {
     }
 
     /// Handle incoming Telegram commands
-    pub async fn handle(bot: Bot, msg: Message, cmd: Command) -> ResponseResult<()> {
+    pub async fn handle(bot: Bot, msg: Message, cmd: Command) -> Result<(), SendFailure> {
         let (display_name, username, user_id) = extract_user_info(&msg);
         let response = match cmd {
             Command::Id => {
                 let chat_id = msg.chat.id;
-                bot.send_message(chat_id, chat_id.to_string()).await?;
+                send_to_chat_with_retry_result(&bot, chat_id, &chat_id.to_string()).await?;
                 format!("Chat ID: {}", chat_id)
             }
             Command::Help => {
                 let help_text = Command::descriptions().to_string();
-                bot.send_message(msg.chat.id, help_text.clone()).await?;
+                send_to_chat_with_retry_result(&bot, msg.chat.id, &help_text).await?;
                 format!("Help: {}", help_text)
             }
         };
@@ -141,10 +166,7 @@ struct ZmqMessage {
     media_group_index: Option<u32>,
 }
 
-/// Events sent to the central channel
-enum Event {
-    Zmq(Vec<Vec<u8>>),
-}
+mod transport;
 
 #[derive(Clone, Debug)]
 struct OutboundReply {
@@ -152,111 +174,8 @@ struct OutboundReply {
     payload: Vec<u8>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct DeliveryReceipt {
-    delivery_id: String,
-    chat_id: i64,
-    text: String,
-    delivered_at_ms: i64,
-}
-
-struct DeliveryReceiptStore {
-    path: PathBuf,
-    file: File,
-    delivered: HashMap<String, DeliveryReceipt>,
-}
-
-impl DeliveryReceiptStore {
-    fn open(path: PathBuf) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("create delivery receipt directory: {error}"))?;
-        }
-        recover_delivery_receipt_tail(&path)?;
-        let mut delivered = HashMap::new();
-        if path.exists() {
-            let file = File::open(&path)
-                .map_err(|error| format!("open {}: {error}", path.display()))?;
-            for (index, line) in BufReader::new(file).lines().enumerate() {
-                let line = line.map_err(|error| {
-                    format!("read {} line {}: {error}", path.display(), index + 1)
-                })?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let receipt: DeliveryReceipt = serde_json::from_str(&line).map_err(|error| {
-                    format!("parse {} line {}: {error}", path.display(), index + 1)
-                })?;
-                delivered.insert(receipt.delivery_id.clone(), receipt);
-            }
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|error| format!("open {} for append: {error}", path.display()))?;
-        sync_receipt_directory(&path)?;
-        Ok(Self { path, file, delivered })
-    }
-
-    fn matching(&self, delivery_id: &str, chat_id: i64, text: &str) -> Option<bool> {
-        self.delivered
-            .get(delivery_id)
-            .map(|receipt| receipt.chat_id == chat_id && receipt.text == text)
-    }
-
-    fn record(&mut self, receipt: DeliveryReceipt) -> Result<(), String> {
-        serde_json::to_writer(&mut self.file, &receipt)
-            .map_err(|error| format!("serialize delivery receipt: {error}"))?;
-        self.file
-            .write_all(b"\n")
-            .and_then(|()| self.file.flush())
-            .and_then(|()| self.file.sync_data())
-            .map_err(|error| format!("sync delivery receipt {}: {error}", self.path.display()))?;
-        self.delivered.insert(receipt.delivery_id.clone(), receipt);
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-fn sync_receipt_directory(path: &Path) -> Result<(), String> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| format!("sync receipt directory {}: {error}", parent.display()))
-}
-
-#[cfg(not(unix))]
-fn sync_receipt_directory(_path: &Path) -> Result<(), String> {
-    Ok(())
-}
-
-fn recover_delivery_receipt_tail(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        return Ok(());
-    }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|error| format!("open {} for receipt recovery: {error}", path.display()))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|error| format!("read {} for receipt recovery: {error}", path.display()))?;
-    if bytes.last().is_some_and(|byte| *byte != b'\n') {
-        let retained = bytes
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(0, |index| index + 1);
-        file.set_len(retained as u64)
-            .and_then(|()| file.seek(SeekFrom::Start(retained as u64)).map(|_| ()))
-            .and_then(|()| file.sync_data())
-            .map_err(|error| format!("recover receipt tail {}: {error}", path.display()))?;
-    }
-    Ok(())
-}
+mod receipts;
+use receipts::{DeliveryReceipt, DeliveryReceiptStore};
 
 type ReceiptState = Arc<Mutex<DeliveryReceiptStore>>;
 
@@ -338,8 +257,15 @@ struct PhotoEntry {
 #[derive(Debug, PartialEq, Eq)]
 enum FlushDecision {
     Empty,
-    SinglePhoto { photo: PhotoEntry, chat_id: i64 },
-    Album { items: Vec<PhotoEntry>, caption_index: u32, chat_id: i64 },
+    SinglePhoto {
+        photo: PhotoEntry,
+        chat_id: i64,
+    },
+    Album {
+        items: Vec<PhotoEntry>,
+        caption_index: u32,
+        chat_id: i64,
+    },
 }
 
 /// Resolve a buffered batch into a FlushDecision. Caption_index is always 0 —
@@ -351,8 +277,15 @@ fn plan_flush(buf: MediaGroupBuf, chat_id: i64) -> FlushDecision {
     let mut items: Vec<PhotoEntry> = buf.photos.into_values().collect();
     match items.len() {
         0 => FlushDecision::Empty,
-        1 => FlushDecision::SinglePhoto { photo: items.remove(0), chat_id },
-        _ => FlushDecision::Album { items, caption_index: 0, chat_id },
+        1 => FlushDecision::SinglePhoto {
+            photo: items.remove(0),
+            chat_id,
+        },
+        _ => FlushDecision::Album {
+            items,
+            caption_index: 0,
+            chat_id,
+        },
     }
 }
 
@@ -407,14 +340,43 @@ async fn enqueue_or_complete(
     image_path: String,
     caption: String,
 ) -> Option<MediaGroupBuf> {
-    let key = BatchKey { group_id: group_id.clone(), chat_id };
+    let key = BatchKey {
+        group_id: group_id.clone(),
+        chat_id,
+    };
     let mut map = state.lock().await;
+    let single_photo = match map.get(&key) {
+        Some(buf) => buf.expected_size != expected_size,
+        None => map.len() >= MAX_PENDING_ALBUMS,
+    };
+    if single_photo {
+        warn!("Album buffer full or inconsistent group size. Sending photo individually for chat {chat_id}");
+        return Some(MediaGroupBuf {
+            expected_size,
+            deadline: Instant::now(),
+            photos: BTreeMap::from([(
+                index,
+                PhotoEntry {
+                    index,
+                    image_path,
+                    caption,
+                },
+            )]),
+        });
+    }
     let buf = map.entry(key.clone()).or_insert_with(|| MediaGroupBuf {
         expected_size,
         photos: BTreeMap::new(),
         deadline: Instant::now() + Duration::from_secs(BATCH_DEADLINE_SECS),
     });
-    buf.photos.insert(index, PhotoEntry { index, image_path, caption });
+    buf.photos.insert(
+        index,
+        PhotoEntry {
+            index,
+            image_path,
+            caption,
+        },
+    );
     let collected = buf.photos.len() as u32;
     if collected >= buf.expected_size {
         // Complete — remove and return for immediate flush.
@@ -446,7 +408,10 @@ async fn drain_expired(state: &BatcherState) -> Vec<(BatchKey, MediaGroupBuf)> {
         if let Some(buf) = map.remove(&k) {
             info!(
                 "Batcher: group={} chat={} TIMEOUT ({} photos collected, expected {})",
-                k.group_id, k.chat_id, buf.photos.len(), buf.expected_size
+                k.group_id,
+                k.chat_id,
+                buf.photos.len(),
+                buf.expected_size
             );
             out.push((k, buf));
         }
@@ -465,10 +430,17 @@ async fn flush_batch(bot: &Bot, chat_id: i64, buf: MediaGroupBuf) {
             warn!("Batcher: flush called with 0 photos; nothing to send");
         }
         FlushDecision::SinglePhoto { photo, .. } => {
-            info!("Batcher: chat={} single-photo fallback ({})", chat_id, photo.image_path);
+            info!(
+                "Batcher: chat={} single-photo fallback ({})",
+                chat_id, photo.image_path
+            );
             send_to_chat_with_image_retry(bot, chat, &photo.caption, &photo.image_path).await;
         }
-        FlushDecision::Album { items, caption_index, .. } => {
+        FlushDecision::Album {
+            items,
+            caption_index,
+            ..
+        } => {
             let n = items.len() as u32;
             if n > TELEGRAM_ALBUM_MAX {
                 warn!(
@@ -486,7 +458,10 @@ async fn flush_batch(bot: &Bot, chat_id: i64, buf: MediaGroupBuf) {
                 }
                 let p = PathBuf::from(&entry.image_path);
                 if !p.exists() {
-                    error!("Batcher: image file missing at flush time: {}", entry.image_path);
+                    error!(
+                        "Batcher: image file missing at flush time: {}",
+                        entry.image_path
+                    );
                     continue;
                 }
                 let input_file = InputFile::file(p);
@@ -499,17 +474,11 @@ async fn flush_batch(bot: &Bot, chat_id: i64, buf: MediaGroupBuf) {
 
             if media.len() < TELEGRAM_ALBUM_MIN as usize {
                 if media.len() == 1 {
-                    if let Some(entry) = items
-                        .iter()
-                        .find(|e| PathBuf::from(&e.image_path).exists())
+                    if let Some(entry) =
+                        items.iter().find(|e| PathBuf::from(&e.image_path).exists())
                     {
-                        send_to_chat_with_image_retry(
-                            bot,
-                            chat,
-                            &entry.caption,
-                            &entry.image_path,
-                        )
-                        .await;
+                        send_to_chat_with_image_retry(bot, chat, &entry.caption, &entry.image_path)
+                            .await;
                     }
                 } else {
                     error!(
@@ -527,126 +496,71 @@ async fn flush_batch(bot: &Bot, chat_id: i64, buf: MediaGroupBuf) {
 
 /// Send an album with the same 3-retry exponential backoff as send_photo.
 async fn send_media_group_with_retry(bot: &Bot, chat: ChatId, media: Vec<InputMedia>) {
-    const MAX_RETRIES: u8 = 3;
-    const BASE_DELAY_MS: u64 = 500;
-    let n = media.len();
-    for attempt in 0..MAX_RETRIES {
-        let m = media.clone();
-        match time::timeout(time::Duration::from_secs(60), bot.send_media_group(chat, m)).await {
-            Ok(Ok(_)) => {
-                info!("Sent media group to {} with {} photos", chat, n);
+    if send_with_retry("album", chat, Duration::from_secs(60), || {
+        bot.send_media_group(chat, media.clone())
+    })
+    .await
+    .is_ok()
+    {
+        info!("Sent media group to {chat} with {} photos", media.len());
+    }
+}
+
+#[derive(Clone)]
+struct Bridge {
+    bot: Bot,
+    settings: Arc<config::TelegramSettings>,
+    batcher: BatcherState,
+    receipts: ReceiptState,
+    replies: mpsc::Sender<OutboundReply>,
+}
+
+impl Bridge {
+    async fn handle(&self, frames: transport::Frames) {
+        let [sender, payload, ..] = &frames[..] else {
+            warn!("ZMQ: missing sender or payload");
+            return;
+        };
+        let cmd = match parse_command(payload) {
+            Ok(cmd) => cmd,
+            Err(error) => {
+                warn!("ZMQ: {error}");
                 return;
             }
-            Ok(Err(err)) => {
-                if attempt < MAX_RETRIES - 1 {
-                    let delay = BASE_DELAY_MS * (2_u64.pow(attempt as u32));
-                    warn!(
-                        "Failed to send media group to {} (attempt {}/{}): {:?}, retrying in {}ms",
-                        chat, attempt + 1, MAX_RETRIES, err, delay
-                    );
-                    time::sleep(time::Duration::from_millis(delay)).await;
-                } else {
-                    error!(
-                        "Failed to send media group to {} after {} attempts: {:?}",
-                        chat, MAX_RETRIES, err
-                    );
+        };
+        if cmd.delivery_id.is_none() {
+            process_zmq_message(&self.bot, &self.settings, &self.batcher, cmd).await;
+            return;
+        }
+        let ack =
+            process_acknowledged_message(&self.bot, &self.settings, &self.receipts, &cmd).await;
+        match delivery_ack_payload(&ack) {
+            Ok(payload) => {
+                if self
+                    .replies
+                    .send(OutboundReply {
+                        target: sender.clone(),
+                        payload,
+                    })
+                    .await
+                    .is_err()
+                {
+                    warn!("ZMQ: reply channel closed before delivery acknowledgement");
                 }
             }
-            Err(_elapsed) => {
-                if attempt < MAX_RETRIES - 1 {
-                    warn!(
-                        "Timeout sending media group to {} (attempt {}/{}), retrying",
-                        chat, attempt + 1, MAX_RETRIES
-                    );
-                } else {
-                    error!(
-                        "Timeout sending media group to {} after {} attempts",
-                        chat, MAX_RETRIES
-                    );
-                }
-            }
+            Err(error) => error!("ZMQ: {error}"),
         }
     }
 }
 
-/// Parse and handle raw ZMQ frames
-async fn handle_zmq_frames(
-    bot: Bot,
-    settings: config::TelegramSettings,
-    batcher: BatcherState,
-    receipts: ReceiptState,
-    replies: std::sync::mpsc::Sender<OutboundReply>,
-    frames: Vec<Vec<u8>>,
-) {
-    if frames.len() < 2 {
-        warn!("ZMQ: Unexpected frame count: {}", frames.len());
-        return;
+fn parse_command(payload: &[u8]) -> Result<ZmqMessage, String> {
+    let mut parts: Vec<serde_json::Value> =
+        serde_json::from_slice(payload).map_err(|e| format!("invalid command envelope: {e}"))?;
+    if parts.len() < 3 || parts[1].as_str() != Some("send_message") {
+        return Err("expected a send_message envelope".into());
     }
-
-    info!("ZMQ: Received message with {} frames", frames.len());
-
-    // Log each frame concisely
-    for (i, frame) in frames.iter().enumerate() {
-        if i < 2 { // Only log first two frames
-            match std::str::from_utf8(frame) {
-                Ok(txt) => info!("ZMQ: Frame {}: {}", i, txt),
-                Err(_) => {
-                    let hex_repr = frame.iter()
-                        .map(|b| format!("{:02x}", b))
-                        .collect::<Vec<_>>()
-                        .join("");
-                    info!("ZMQ: Frame {} (hex): {}", i, hex_repr);
-                }
-            }
-        }
-    }
-
-    // Payload is in frame[1]
-    if let Ok(payload) = std::str::from_utf8(&frames[1]) {
-        match serde_json::from_str::<serde_json::Value>(payload) {
-            Ok(val) => {
-                if let Some(arr) = val.as_array() {
-                    if arr.len() >= 3 {
-                        match serde_json::from_value::<ZmqMessage>(arr[2].clone()) {
-                            Ok(cmd) => {
-                                info!("ZMQ: Successfully extracted command: {:?}", cmd);
-                                if cmd.delivery_id.is_some() {
-                                    let ack = process_acknowledged_message(
-                                        &bot,
-                                        &settings,
-                                        &receipts,
-                                        &cmd,
-                                    )
-                                    .await;
-                                    match delivery_ack_payload(&ack) {
-                                        Ok(payload) => {
-                                            if replies.send(OutboundReply {
-                                                target: frames[0].clone(),
-                                                payload,
-                                            }).is_err() {
-                                                error!("ZMQ: reply channel closed before delivery acknowledgement");
-                                            }
-                                        }
-                                        Err(error) => error!("ZMQ: {error}"),
-                                    }
-                                } else {
-                                    process_zmq_message(&bot, &settings, &batcher, cmd).await
-                                }
-                            },
-                            Err(err) => error!("Invalid command structure: {:?}", err),
-                        }
-                    } else {
-                        error!("JSON array too short (needs 3+ elements)");
-                    }
-                } else {
-                    error!("JSON payload is not an array");
-                }
-            },
-            Err(err) => error!("Failed to parse JSON: {:?}", err),
-        }
-    } else {
-        error!("Non-UTF8 payload in message");
-    }
+    serde_json::from_value(parts[2].take())
+        .map_err(|e| format!("invalid send_message payload: {e}"))
 }
 
 async fn process_acknowledged_message(
@@ -677,28 +591,36 @@ async fn process_acknowledged_message(
     // Serialize each acknowledged identity through the receipt store. This
     // prevents two concurrent redeliveries from both reaching Telegram.
     let mut store = receipts.lock().await;
-    match store.matching(&delivery_id, chat_id, &cmd.text) {
-        Some(true) => {
+    match tokio::task::block_in_place(|| store.matching(&delivery_id, chat_id, &cmd.text)) {
+        Err(error) => {
+            error!("Cannot check delivery receipts: {error}");
+            return DeliveryAck {
+                delivery_id,
+                status: DeliveryAckStatus::RetryableFailure,
+                detail: Some(format!("receipt lookup failed: {error}")),
+            };
+        }
+        Ok(Some(true)) => {
             return DeliveryAck {
                 delivery_id,
                 status: DeliveryAckStatus::Delivered,
                 detail: Some("already delivered".to_string()),
             };
         }
-        Some(false) => {
+        Ok(Some(false)) => {
             return DeliveryAck {
                 delivery_id,
                 status: DeliveryAckStatus::PermanentFailure,
                 detail: Some("delivery_id reused with different content".to_string()),
             };
         }
-        None => {}
+        Ok(None) => {}
     }
     if let Err(error) = send_to_chat_with_retry_result(bot, ChatId(chat_id), &cmd.text).await {
         return DeliveryAck {
             delivery_id,
-            status: DeliveryAckStatus::RetryableFailure,
-            detail: Some(error),
+            status: error.status(),
+            detail: Some(error.detail()),
         };
     }
     let receipt = DeliveryReceipt {
@@ -707,19 +629,21 @@ async fn process_acknowledged_message(
         text: cmd.text.clone(),
         delivered_at_ms: current_epoch_ms(),
     };
-    match store.record(receipt) {
+    match tokio::task::block_in_place(|| store.record(receipt)) {
         Ok(()) => DeliveryAck {
             delivery_id,
             status: DeliveryAckStatus::Delivered,
             detail: None,
         },
-        Err(error) => DeliveryAck {
-            delivery_id,
-            status: DeliveryAckStatus::RetryableFailure,
-            detail: Some(format!(
-                "Telegram accepted message but receipt persistence failed; outcome uncertain: {error}"
-            )),
-        },
+        Err(error) => {
+            error!("Telegram accepted a message but its delivery receipt could not be written: {error}");
+            let detail = format!("Telegram accepted message but receipt persistence failed; outcome uncertain: {error}");
+            DeliveryAck {
+                delivery_id,
+                status: DeliveryAckStatus::RetryableFailure,
+                detail: Some(detail),
+            }
+        }
     }
 }
 
@@ -730,526 +654,221 @@ async fn process_zmq_message(
     batcher: &BatcherState,
     cmd: ZmqMessage,
 ) {
-    info!("Processing ZMQ message: {:?}", cmd);
-
-    // ── Album batching path ──────────────────────────────────────────────────
-    // When all three media_group_* fields are present AND size is in the
-    // Telegram-supported range 2..=10, route each photo through the batcher.
-    // Anything else (missing fields, invalid size) falls through to the
-    // existing per-message send_photo path.
-    let album_valid = cmd.media_group_id.is_some()
-        && cmd.media_group_size
-            .map(|s| (TELEGRAM_ALBUM_MIN..=TELEGRAM_ALBUM_MAX).contains(&s))
-            .unwrap_or(false)
-        && cmd.media_group_index.is_some()
-        && cmd.image_path.is_some();
-    if album_valid {
-        let group_id = cmd.media_group_id.clone().expect("checked");
-        let size = cmd.media_group_size.expect("checked");
-        let index = cmd.media_group_index.expect("checked");
-        let image_path = cmd.image_path.clone().expect("checked");
-        let caption = cmd.text.clone();
-
-        // Resolve the chat list (single chat_id OR subscriber_list expansion)
-        let chat_targets: Vec<i64> = if let Some(cid) = cmd.chat_id {
-            vec![cid]
-        } else if let Some(list_name) = cmd.subscriber_list.as_ref() {
-            if let Some(subs) = settings.subscriber_lists.get(list_name) {
-                subs.to_vec()
-            } else {
-                warn!("Subscriber list '{}' not found; using owner_chat_id", list_name);
-                vec![settings.owner_chat_id]
-            }
-        } else {
-            vec![settings.owner_chat_id]
-        };
-
-        // For each chat, enqueue into its own per-(group_id, chat_id) batch.
-        // Completed batches are flushed immediately; partial batches wait for
-        // their siblings or the sweep task's deadline check.
-        for chat_id in chat_targets {
-            let maybe_complete = enqueue_or_complete(
-                batcher,
-                group_id.clone(),
-                chat_id,
-                size,
-                index,
-                image_path.clone(),
-                caption.clone(),
-            )
-            .await;
-            if let Some(buf) = maybe_complete {
-                flush_batch(bot, chat_id, buf).await;
-            }
-        }
-        return;
-    }
-
-    // ── Legacy single-message path (unchanged) ───────────────────────────────
-    if let Some(chat_id) = cmd.chat_id {
-        if let Some(img_path) = &cmd.image_path {
-            send_to_chat_with_image_retry(bot, ChatId(chat_id), &cmd.text, img_path).await;
-        } else {
-            send_to_chat_with_retry(bot, ChatId(chat_id), &cmd.text).await;
-        }
-    } else if let Some(list_name) = &cmd.subscriber_list {
-        if let Some(subs) = settings.subscriber_lists.get(list_name) {
-            let mut tasks = tokio::task::JoinSet::new();
-            for &sub_id in subs {
-                let bot = bot.clone();
-                let text = cmd.text.clone();
-                let image_path = cmd.image_path.clone();
-                tasks.spawn(async move {
-                    if let Some(img_path) = &image_path {
-                        send_to_chat_with_image_retry(&bot, ChatId(sub_id), &text, img_path).await;
-                    } else {
-                        send_to_chat_with_retry(&bot, ChatId(sub_id), &text).await;
-                    }
-                });
-            }
-            while tasks.join_next().await.is_some() {}
-        } else {
-            warn!("Subscriber list '{}' not found", list_name);
+    let targets: &[i64] = if let Some(id) = &cmd.chat_id {
+        std::slice::from_ref(id)
+    } else if let Some(name) = &cmd.subscriber_list {
+        let Some(list) = settings.subscriber_lists.get(name) else {
+            warn!("Subscriber list '{name}' not found");
             send_to_chat_with_retry(
                 bot,
                 ChatId(settings.owner_chat_id),
-                &format!("Warning: unknown subscriber list '{}'", list_name),
-            ).await;
-        }
-    } else if let Some(img_path) = &cmd.image_path {
-        send_to_chat_with_image_retry(bot, ChatId(settings.owner_chat_id), &cmd.text, img_path).await;
+                &format!("Warning: unknown subscriber list '{name}'"),
+            )
+            .await;
+            return;
+        };
+        list
     } else {
-        send_to_chat_with_retry(bot, ChatId(settings.owner_chat_id), &cmd.text).await;
+        std::slice::from_ref(&settings.owner_chat_id)
+    };
+
+    let position = cmd
+        .media_group_size
+        .zip(cmd.media_group_index)
+        .filter(|(size, index)| {
+            (TELEGRAM_ALBUM_MIN..=TELEGRAM_ALBUM_MAX).contains(size) && index < size
+        });
+    for &id in targets {
+        match (&cmd.image_path, &cmd.media_group_id, position) {
+            (Some(path), Some(group), Some((size, index))) => {
+                if let Some(batch) = enqueue_or_complete(
+                    batcher,
+                    group.clone(),
+                    id,
+                    size,
+                    index,
+                    path.clone(),
+                    cmd.text.clone(),
+                )
+                .await
+                {
+                    flush_batch(bot, id, batch).await;
+                }
+            }
+            (Some(path), ..) => {
+                send_to_chat_with_image_retry(bot, ChatId(id), &cmd.text, path).await
+            }
+            _ => send_to_chat_with_retry(bot, ChatId(id), &cmd.text).await,
+        }
     }
 }
 
-/// Send a message with retry logic for resilience
-async fn send_to_chat_with_retry(bot: &Bot, chat: ChatId, text: &str) {
-    let _ = send_to_chat_with_retry_result(bot, chat, text).await;
+#[derive(Debug)]
+enum SendFailure {
+    Telegram(teloxide::RequestError),
+    Timeout,
+}
+
+impl SendFailure {
+    fn status(&self) -> DeliveryAckStatus {
+        use teloxide::{ApiError, RequestError};
+        match self {
+            Self::Telegram(
+                RequestError::Api(
+                    ApiError::BotBlocked
+                    | ApiError::BotKicked
+                    | ApiError::CantTalkWithBots
+                    | ApiError::CantInitiateConversation
+                    | ApiError::UserDeactivated
+                    | ApiError::ChatNotFound
+                    | ApiError::MessageTextIsEmpty
+                    | ApiError::MessageIsTooLong,
+                )
+                | RequestError::MigrateToChatId(_),
+            ) => DeliveryAckStatus::PermanentFailure,
+            _ => DeliveryAckStatus::RetryableFailure,
+        }
+    }
+
+    fn detail(&self) -> String {
+        match self {
+            Self::Timeout => "Telegram request timed out".into(),
+            Self::Telegram(teloxide::RequestError::InvalidJson { source, .. }) => {
+                format!("Invalid response from Telegram: {source}")
+            }
+            Self::Telegram(error) => error.to_string(),
+        }
+    }
+}
+
+async fn send_with_retry<T, R>(
+    kind: &str,
+    chat: ChatId,
+    timeout: Duration,
+    request: impl Fn() -> R,
+) -> Result<T, SendFailure>
+where
+    R: std::future::IntoFuture<Output = ResponseResult<T>>,
+{
+    let mut delay = Duration::from_millis(500);
+    let mut attempt = 1;
+    loop {
+        let failure = match time::timeout(timeout, request()).await {
+            Ok(Ok(result)) => return Ok(result),
+            Ok(Err(error)) => SendFailure::Telegram(error),
+            Err(_) => SendFailure::Timeout,
+        };
+        let wait = match &failure {
+            SendFailure::Telegram(teloxide::RequestError::RetryAfter(seconds)) => {
+                seconds.duration().max(delay)
+            }
+            _ => delay,
+        };
+        if attempt >= 3
+            || matches!(failure.status(), DeliveryAckStatus::PermanentFailure)
+            || wait > Duration::from_secs(60)
+        {
+            error!(
+                "Telegram {kind} to {chat} failed on attempt {attempt}: {}",
+                failure.detail()
+            );
+            return Err(failure);
+        }
+        warn!(
+            "Telegram {kind} to {chat}: {}. Retrying in {wait:?}",
+            failure.detail()
+        );
+        time::sleep(wait).await;
+        delay *= 2;
+        attempt += 1;
+    }
 }
 
 async fn send_to_chat_with_retry_result(
     bot: &Bot,
     chat: ChatId,
     text: &str,
-) -> Result<(), String> {
-    const MAX_RETRIES: u8 = 3;
-    const BASE_DELAY_MS: u64 = 500;
-    let mut last_error = "Telegram delivery failed".to_string();
-
-    for attempt in 0..MAX_RETRIES {
-        match time::timeout(
-            time::Duration::from_secs(30),
-            bot.send_message(chat, text),
-        ).await {
-            Ok(Ok(_)) => {
-                info!("Sent message to {}: \"{}\"", chat, if text.len() > 30 { format!("{}...", truncate_str(text, 30)) } else { text.to_string() });
-                return Ok(());
-            }
-            Ok(Err(err)) => {
-                last_error = format!("Telegram API error: {err}");
-                if attempt < MAX_RETRIES - 1 {
-                    let delay = BASE_DELAY_MS * (2_u64.pow(attempt as u32));
-                    warn!("Failed to send to {} (attempt {}/{}): {:?}, retrying in {}ms",
-                          chat, attempt + 1, MAX_RETRIES, err, delay);
-                    time::sleep(time::Duration::from_millis(delay)).await;
-                } else {
-                    error!("Failed to send to {} after {} attempts: {:?}", chat, MAX_RETRIES, err);
-                }
-            }
-            Err(_elapsed) => {
-                last_error = "Telegram API timeout".to_string();
-                if attempt < MAX_RETRIES - 1 {
-                    warn!("Timeout sending to {} (attempt {}/{}), retrying", chat, attempt + 1, MAX_RETRIES);
-                } else {
-                    error!("Timeout sending to {} after {} attempts", chat, MAX_RETRIES);
-                }
-            }
-        }
-    }
-    Err(last_error)
+) -> Result<(), SendFailure> {
+    send_with_retry("message", chat, Duration::from_secs(30), || {
+        bot.send_message(chat, text)
+    })
+    .await?;
+    info!("Sent message to {chat}: {}", truncate_str(text, 30));
+    Ok(())
 }
 
-/// Send a message with an image with retry logic for resilience
+async fn send_to_chat_with_retry(bot: &Bot, chat: ChatId, text: &str) {
+    let _ = send_to_chat_with_retry_result(bot, chat, text).await;
+}
+
 async fn send_to_chat_with_image_retry(bot: &Bot, chat: ChatId, text: &str, image_path: &str) {
-    const MAX_RETRIES: u8 = 3;
-    const BASE_DELAY_MS: u64 = 500;
-    
-    let path = PathBuf::from(image_path);
-    if !path.exists() {
-        error!("Image file not found: {}", image_path);
-        // Fall back to sending just the text
+    if !Path::new(image_path).is_file() {
+        warn!("Image file missing: {image_path}. Sending text to {chat}");
         send_to_chat_with_retry(bot, chat, text).await;
         return;
     }
-
-    for attempt in 0..MAX_RETRIES {
-        let path = PathBuf::from(image_path);
-        let input_file = InputFile::file(path);
-
-        match time::timeout(
-            time::Duration::from_secs(60),
-            bot.send_photo(chat, input_file.clone()).caption(text),
-        ).await {
-            Ok(Ok(_)) => {
-                info!("Sent image message to {}: \"{}\" with image {}",
-                      chat,
-                      if text.len() > 30 { format!("{}...", truncate_str(text, 30)) } else { text.to_string() },
-                      image_path);
-                return;
-            }
-            Ok(Err(err)) => {
-                if attempt < MAX_RETRIES - 1 {
-                    let delay = BASE_DELAY_MS * (2_u64.pow(attempt as u32));
-                    warn!("Failed to send image to {} (attempt {}/{}): {:?}, retrying in {}ms",
-                          chat, attempt + 1, MAX_RETRIES, err, delay);
-                    time::sleep(time::Duration::from_millis(delay)).await;
-                } else {
-                    error!("Failed to send image to {} after {} attempts: {:?}", chat, MAX_RETRIES, err);
-                    warn!("Falling back to text-only message");
-                    send_to_chat_with_retry(bot, chat, &format!("{} (Image attachment failed: {})", text, image_path)).await;
-                }
-            }
-            Err(_elapsed) => {
-                if attempt < MAX_RETRIES - 1 {
-                    warn!("Timeout sending image to {} (attempt {}/{}), retrying", chat, attempt + 1, MAX_RETRIES);
-                } else {
-                    error!("Timeout sending image to {} after {} attempts", chat, MAX_RETRIES);
-                    warn!("Falling back to text-only message");
-                    send_to_chat_with_retry(bot, chat, &format!("{} (Image attachment failed: {})", text, image_path)).await;
-                }
-            }
+    match send_with_retry("photo", chat, Duration::from_secs(60), || {
+        bot.send_photo(chat, InputFile::file(image_path))
+            .caption(text)
+    })
+    .await
+    {
+        Ok(_) => info!("Sent image to {chat}"),
+        Err(SendFailure::Telegram(teloxide::RequestError::RetryAfter(_))) => {}
+        Err(failure) if matches!(failure.status(), DeliveryAckStatus::PermanentFailure) => {}
+        Err(_) => {
+            send_to_chat_with_retry(
+                bot,
+                chat,
+                &format!("{text} (Image attachment failed: {image_path})"),
+            )
+            .await
         }
     }
 }
 
-/// Set up a custom logger with condensed, colorful output
 fn setup_logger() {
     struct CustomLogger;
-
     impl log::Log for CustomLogger {
         fn enabled(&self, metadata: &Metadata) -> bool {
             metadata.level() <= Level::Info
         }
-
         fn log(&self, record: &Record) {
-            if self.enabled(record.metadata()) {
-                let timestamp = Local::now().format("%H:%M:%S").to_string();
-                let message = record.args().to_string();
-
-                // Color coding based on message type and level
-                let (color_code, prefix) = match record.level() {
-                    Level::Error => ("\x1b[31m", "ERROR"), // Red for errors
-                    Level::Warn => ("\x1b[33m", "WARN "), // Yellow for warnings
-                    Level::Info => {
-                        if message.contains("ZMQ:") {
-                            if message.contains("received message") || message.contains("Received message") {
-                                ("\x1b[36m", "ZMQ ") // Cyan for ZMQ received messages
-                            } else {
-                                ("\x1b[90m", "ZMQ ") // Dark gray for other ZMQ messages
-                            }
-                        } else if message.contains("telegram") || message.contains("bot") {
-                            ("\x1b[32m", "BOT ") // Green for bot-related messages
-                        } else if message.contains("Processing") || message.contains("command") {
-                            ("\x1b[35m", "CMD ") // Magenta for command processing
-                        } else if message.contains("Sent message") {
-                            ("\x1b[34m", "MSG ") // Blue for sent messages
-                        } else {
-                            ("\x1b[0m", "INFO") // Default for other info messages
-                        }
-                    }
-                    _ => ("\x1b[0m", "INFO"), // Default color for other levels
-                };
-
-                // Reset color code at the end
-                let reset_code = "\x1b[0m";
-                let log_message = if message.contains("ZMQ:") {
-                    // For ZMQ messages, extract just the important parts
-                    if message.contains("poll detected") || message.contains("entering") || 
-                       message.contains("poll error") || message.contains("timeout") {
-                        // Skip verbose polling messages
-                        return;
-                    } else if let Some(idx) = message.find("Frame 0:") {
-                        // For frame logging, condense to show just the sender
-                        format!("From: {}", message.get(idx + 8..).unwrap_or("").trim())
-                    } else if message.contains("Frame 1:") && message.contains("send_message") {
-                        // For message content, extract key parts to make it more readable
-                        let content = message.find("Frame 1:")
-                            .and_then(|idx| message.get(idx + 8..))
-                            .unwrap_or("")
-                            .trim();
-                        if content.contains("text") {
-                            if let Some(text_start) = content.find("\"text\":") {
-                                let text_content = content.get(text_start + 8..).unwrap_or("");
-                                if let Some(end) = text_content.find("\",") {
-                                    format!("Content: {}", text_content.get(..end).unwrap_or(text_content))
-                                } else if let Some(end) = text_content.find("\"}") {
-                                    format!("Content: {}", text_content.get(..end).unwrap_or(text_content))
-                                } else {
-                                    format!("Message: {}", content)
-                                }
-                            } else {
-                                format!("Message: {}", content)
-                            }
-                        } else {
-                            format!("Message: {}", content)
-                        }
-                    } else if message.contains("Successfully extracted command") {
-                        // Extract just the command details
-                        if let Some(idx) = message.find("command:") {
-                            format!("Command: {}", message.get(idx + 8..).unwrap_or("").trim())
-                        } else {
-                            message.clone()
-                        }
-                    } else if message.contains("Processing ZMQ message") {
-                        // Extract just the essential parts
-                        "Processing message".to_string()
-                    } else {
-                        // Keep other ZMQ messages as is, but without the prefix
-                        message.replace("ZMQ: ", "")
-                    }
-                } else {
-                    message
-                };
-                
-                // Condensed output format: [time] [type] message
-                println!("{}{} [{}] {}{}", color_code, timestamp, prefix, log_message, reset_code);
+            if !self.enabled(record.metadata()) {
+                return;
             }
+            let message = record.args().to_string();
+            let (color, prefix) = match record.level() {
+                Level::Error => (31, "ERROR"),
+                Level::Warn => (33, "WARN "),
+                _ if message.starts_with("ZMQ: ") => (36, "ZMQ "),
+                _ if message.contains("telegram") || message.contains("bot") => (32, "BOT "),
+                _ if message.starts_with("Sent ") => (34, "MSG "),
+                _ => (0, "INFO"),
+            };
+            let message = message.strip_prefix("ZMQ: ").unwrap_or(&message);
+            let _ = writeln!(
+                std::io::stdout().lock(),
+                "\x1b[{color}m{} [{prefix}] {message}\x1b[0m",
+                Local::now().format("%H:%M:%S")
+            );
         }
-
         fn flush(&self) {}
     }
-
-    let _ = log::set_boxed_logger(Box::new(CustomLogger)).map(|()| log::set_max_level(LevelFilter::Info));
+    let _ = log::set_boxed_logger(Box::new(CustomLogger))
+        .map(|()| log::set_max_level(LevelFilter::Info));
 }
 
-#[tokio::main]
-async fn main() {
-    // Initialize custom logger
-    setup_logger();
+const MAX_HANDLERS: usize = 16;
+const MAX_PENDING_ALBUMS: usize = 256;
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 
-    // Load config
-    let app_config = match config::AppConfig::load() {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            error!("{}", err);
-            error!("Ensure ~/.corky/config.toml exists with a [telegram] section");
-            return;
-        }
-    };
-    let settings = app_config.telegram.clone();
-
-    // Create bot
-    let bot = Bot::new(&settings.bot_token);
-    let username = match time::timeout(Duration::from_secs(5), bot.get_me().send()).await {
-        Ok(Ok(me)) => me.user.username,
-        _ => None,
-    };
-    match username {
-        Some(username) => info!("Starting telegram_zmq_bot (@{username} )"),
-        None => info!("Starting telegram_zmq_bot (username unavailable)"),
-    }
-    let receipt_path = match delivery_receipts_path(&settings) {
-        Ok(path) => path,
-        Err(error) => {
-            error!("Cannot configure durable delivery receipts: {error}");
-            return;
-        }
-    };
-    let receipts = match DeliveryReceiptStore::open(receipt_path) {
-        Ok(store) => Arc::new(Mutex::new(store)),
-        Err(error) => {
-            error!("Cannot open durable delivery receipts: {error}");
-            return;
-        }
-    };
-
-    // Telegram album batcher: shared across all incoming-message handlers.
-    // Photos arriving with the same media_group_id accumulate here until
-    // complete or the deadline elapses, then flush as a single sendMediaGroup.
-    let batcher: BatcherState = new_batcher();
-
-    // Periodic sweeper: every BATCH_SWEEP_INTERVAL_MS, scan the batcher for
-    // entries past their deadline and flush whatever photos arrived. Runs for
-    // the lifetime of the process; tokio shutdown is implicit at process exit.
-    {
-        let bot = bot.clone();
-        let batcher = batcher.clone();
-        tokio::spawn(async move {
-            let mut interval =
-                time::interval(time::Duration::from_millis(BATCH_SWEEP_INTERVAL_MS));
-            interval.tick().await; // skip the immediate first tick
-            loop {
-                interval.tick().await;
-                let expired = drain_expired(&batcher).await;
-                for (key, buf) in expired {
-                    flush_batch(&bot, key.chat_id, buf).await;
-                }
-            }
-        });
-    }
-
-    // Central event channel (bounded to prevent unbounded memory growth)
-    let (tx, mut rx) = mpsc::channel::<Event>(256);
-    let (reply_tx, reply_rx) = std::sync::mpsc::channel::<OutboundReply>();
-
-    // Shutdown flag shared with the ZMQ thread
-    let shutdown_flag = Arc::new(AtomicBool::new(false));
-
-    // Spawn ZMQ listener in a dedicated thread
-    let zmq_handle = {
-        let tx = tx.clone();
-        let endpoint = settings.zmq_endpoint.clone();
-        let shutdown = shutdown_flag.clone();
-        thread::spawn(move || {
-            info!("ZMQ: Starting listener thread");
-            let context = zmq::Context::new();
-
-            // Outer reconnection loop
-            while !shutdown.load(Ordering::Acquire) {
-                let socket = match context.socket(zmq::DEALER) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        error!("Failed to create ZMQ socket: {:?}, retrying in 5s", e);
-                        std::thread::sleep(std::time::Duration::from_secs(5));
-                        continue;
-                    }
-                };
-
-                // Set identity exactly like the Python script
-                let identity = b"telegram".to_vec();
-                if let Err(e) = socket.set_identity(&identity) {
-                    error!("Failed to set ZMQ identity: {:?}, retrying in 5s", e);
-                    std::thread::sleep(std::time::Duration::from_secs(5));
-                    continue;
-                }
-
-                info!("ZMQ: DEALER socket connecting to {}", endpoint);
-                match socket.connect(&endpoint) {
-                    Ok(_) => info!("ZMQ: Successfully connected to {}", endpoint),
-                    Err(e) => {
-                        error!("Failed to connect to ZMQ endpoint: {:?}, retrying in 5s", e);
-                        std::thread::sleep(std::time::Duration::from_secs(5));
-                        continue;
-                    }
-                }
-
-                // Set socket options for better reliability
-                if let Err(e) = socket.set_linger(0) {
-                    warn!("Failed to set ZMQ linger option: {:?}", e);
-                }
-
-                if let Err(e) = socket.set_reconnect_ivl(1000) {
-                    warn!("Failed to set ZMQ reconnect interval: {:?}", e);
-                }
-
-                if let Err(e) = socket.set_reconnect_ivl_max(30000) {
-                    warn!("Failed to set ZMQ max reconnect interval: {:?}", e);
-                }
-
-                // Create items for polling, similar to Python implementation
-                let mut items = [socket.as_poll_item(zmq::POLLIN)];
-                info!("ZMQ: Entering polling loop");
-
-                // Connection health check tracker
-                let mut consecutive_errors = 0;
-                let max_consecutive_errors = 10;
-
-                // Inner polling loop - runs until max consecutive errors or shutdown
-                while consecutive_errors < max_consecutive_errors && !shutdown.load(Ordering::Acquire) {
-                    while let Ok(reply) = reply_rx.try_recv() {
-                        match socket.send_multipart(
-                            [reply.target.as_slice(), reply.payload.as_slice()],
-                            zmq::DONTWAIT,
-                        ) {
-                            Ok(()) => {}
-                            Err(error) => {
-                                error!("ZMQ: failed to send delivery acknowledgement: {error}");
-                            }
-                        }
-                    }
-                    // Short poll keeps delivery acknowledgements and shutdown responsive.
-                    match zmq::poll(&mut items, 100) {
-                        Ok(0) => {
-                            // No events, just a timeout
-                            trace!("ZMQ: Poll timeout, connection still alive");
-                        },
-                        Ok(_) => {
-                            // Check if our socket has data
-                            if items[0].get_revents().contains(zmq::POLLIN) {
-                                match socket.recv_multipart(0) {
-                                    Ok(frames) => {
-                                        info!("ZMQ: Received message with {} frames", frames.len());
-                                        let mut event = Event::Zmq(frames);
-                                        loop {
-                                            match tx.try_send(event) {
-                                                Ok(()) => break,
-                                                Err(mpsc::error::TrySendError::Full(returned)) => {
-                                                    if shutdown.load(Ordering::Acquire) {
-                                                        info!("ZMQ: Shutdown during channel-full, exiting");
-                                                        return;
-                                                    }
-                                                    event = returned;
-                                                    std::thread::sleep(std::time::Duration::from_millis(50));
-                                                }
-                                                Err(mpsc::error::TrySendError::Closed(_)) => {
-                                                    info!("ZMQ: Channel closed, shutting down");
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                        consecutive_errors = 0;
-                                    }
-                                    Err(err) => {
-                                        error!("ZMQ recv error: {:?}", err);
-                                        consecutive_errors += 1;
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            error!("ZMQ poll error: {:?}", err);
-                            consecutive_errors += 1;
-                        }
-                    }
-                }
-
-                if shutdown.load(Ordering::Acquire) {
-                    break;
-                }
-
-                // If we reached max consecutive errors, close socket and reconnect
-                error!("ZMQ: Too many consecutive errors ({}), reconnecting...", max_consecutive_errors);
-                let _ = socket.disconnect(&endpoint);
-                drop(socket);
-                std::thread::sleep(std::time::Duration::from_secs(5));
-            }
-
-            info!("ZMQ: Listener thread exiting");
-        })
-    };
-
-    // Shutdown notification for instant signaling
-    let shutdown_notify = Arc::new(Notify::new());
-
-    // Spawn CTRL+C handler
-    {
-        let shutdown_flag = shutdown_flag.clone();
-        let shutdown_notify = shutdown_notify.clone();
-        tokio::spawn(async move {
-            if signal::ctrl_c().await.is_ok() {
-                info!("CTRL+C received; initiating shutdown");
-                shutdown_flag.store(true, Ordering::Release);
-                shutdown_notify.notify_one();
-            }
-        });
-    }
-
-    // Telegram command dispatcher (no internal CTRL+C handler).
-    // Two branches: regular messages (private/group chats) and channel posts
-    // (broadcast channels). Channel posts arrive on update.channel_post, not
-    // update.message, so they need their own filter — but commands::handle
-    // accepts either since both are teloxide `Message`s.
+fn start_dispatcher(
+    bot: Bot,
+) -> (
+    teloxide::dispatching::ShutdownToken,
+    tokio::task::JoinHandle<()>,
+) {
     let handler = dptree::entry()
         .branch(
             Update::filter_message()
@@ -1261,68 +880,254 @@ async fn main() {
                 .filter_command::<commands::Command>()
                 .endpoint(commands::handle),
         );
-    let mut dispatcher = Dispatcher::builder(bot.clone(), handler).build();
-    let dispatch_shutdown = dispatcher.shutdown_token();
-    let dispatch_task = tokio::spawn(async move {
-        dispatcher.dispatch().await;
-    });
-
-    // Central event loop: handle ZMQ messages or shutdown via select!
-    loop {
-        tokio::select! {
-            _ = shutdown_notify.notified() => {
-                info!("Shutdown signal received; exiting event loop");
-                break;
-            }
-            event = rx.recv() => {
-                match event {
-                    Some(Event::Zmq(frames)) => {
-                        let bot = bot.clone();
-                        let settings = settings.clone();
-                        let batcher = batcher.clone();
-                        let receipts = receipts.clone();
-                        let replies = reply_tx.clone();
-                        tokio::spawn(async move {
-                            handle_zmq_frames(
-                                bot,
-                                settings,
-                                batcher,
-                                receipts,
-                                replies,
-                                frames,
-                            ).await;
-                        });
-                    }
-                    None => {
-                        info!("Event channel closed; exiting event loop");
-                        break;
+    let cached = teloxide::adaptors::CacheMe::new(bot.clone());
+    let mut dispatcher = Dispatcher::builder(cached.clone(), handler)
+        .dependencies(dptree::deps![bot.clone()])
+        // Preserve per-chat ordering while bounding the number of live workers.
+        .distribution_function(|update| Some(update.chat().map_or(0, |c| c.id.0.rem_euclid(16))))
+        .worker_queue_size(16)
+        .build();
+    let stop = dispatcher.shutdown_token();
+    let task = tokio::spawn(async move {
+        let mut delay = Duration::from_secs(1);
+        loop {
+            match time::timeout(Duration::from_secs(10), cached.get_me().send()).await {
+                Ok(Ok(me)) => {
+                    let Some(username) = &me.user.username else {
+                        error!("Telegram returned an invalid bot identity without a username");
+                        return;
+                    };
+                    info!("Starting telegram_zmq_bot (@{username} )");
+                    let listener = teloxide::update_listeners::polling_default(bot.clone()).await;
+                    let errors = LoggingErrorHandler::with_custom_text("Telegram polling error");
+                    match dispatcher
+                        .try_dispatch_with_listener(listener, errors)
+                        .await
+                    {
+                        Ok(()) => return,
+                        Err(error) => {
+                            warn!("Cannot start Telegram polling: {error}. Retrying in {delay:?}")
+                        }
                     }
                 }
+                Ok(Err(error)) => {
+                    warn!("Telegram identity unavailable: {error}. Retrying in {delay:?}")
+                }
+                Err(_) => warn!("Telegram identity request timed out. Retrying in {delay:?}"),
+            }
+            time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(60));
+        }
+    });
+    (stop, task)
+}
+
+async fn termination_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
+        tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    signal::ctrl_c().await
+}
+
+async fn load_inputs() -> Result<(config::TelegramSettings, DeliveryReceiptStore), String> {
+    tokio::task::spawn_blocking(|| {
+        let settings = config::AppConfig::load()?.telegram;
+        let path = delivery_receipts_path(&settings)?;
+        let store = DeliveryReceiptStore::open(path.clone()).map_err(|error| {
+            format!(
+                "cannot open delivery receipts at {}: {error}",
+                path.display()
+            )
+        })?;
+        Ok((settings, store))
+    })
+    .await
+    .map_err(|error| format!("settings and receipt worker stopped: {error}"))?
+}
+
+fn spawn_message(
+    workers: &mut tokio::task::JoinSet<()>,
+    bridge: &Bridge,
+    frames: transport::Frames,
+) {
+    let bridge = bridge.clone();
+    workers.spawn(async move { bridge.handle(frames).await });
+}
+
+fn check_worker(result: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = result {
+        error!("Delivery worker stopped: {error}");
+    }
+}
+
+fn retry_pending_receipt(receipts: &ReceiptState) {
+    if let Ok(mut store) = receipts.try_lock() {
+        if let Err(error) = tokio::task::block_in_place(|| store.flush_pending()) {
+            warn!("Pending delivery receipt is still unwritten: {error}");
+        }
+    }
+}
+
+async fn run() -> Result<(), String> {
+    let quit = termination_signal();
+    tokio::pin!(quit);
+    let mut delay = Duration::from_secs(2);
+    let (settings, store) = loop {
+        tokio::select! {
+            biased;
+            signal = &mut quit => return signal.map_err(|e| e.to_string()),
+            result = load_inputs() => match result {
+                Ok(inputs) => break inputs,
+                Err(error) => error!("Startup failed: {error}. Retrying in {delay:?}"),
             }
         }
-    }
+        tokio::select! {
+            signal = &mut quit => return signal.map_err(|e| e.to_string()),
+            _ = time::sleep(delay) => {}
+        }
+        delay = (delay * 2).min(Duration::from_secs(60));
+    };
 
-    // Shut down the Telegram dispatcher gracefully
-    if let Ok(fut) = dispatch_shutdown.shutdown() {
-        if time::timeout(time::Duration::from_secs(10), fut).await.is_err() {
-            warn!("Telegram dispatcher shutdown timed out");
+    let bot = Bot::new(&settings.bot_token);
+    let (events, mut rx) = mpsc::channel(128);
+    let (replies, reply_rx) = mpsc::channel(128);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (done, mut listener_done) = tokio::sync::oneshot::channel();
+    let listener = {
+        let stop = shutdown.clone();
+        let endpoint = settings.zmq_endpoint.clone();
+        thread::Builder::new()
+            .name("zmq-listener".into())
+            .spawn(move || {
+                transport::listen(&endpoint, events, reply_rx, &stop);
+                let _ = done.send(());
+            })
+            .map_err(|e| format!("cannot start ZMQ listener: {e}"))?
+    };
+    let (stop_dispatch, mut dispatch) = start_dispatcher(bot.clone());
+    let bridge = Bridge {
+        bot,
+        settings: Arc::new(settings),
+        receipts: Arc::new(Mutex::new(store)),
+        batcher: new_batcher(),
+        replies,
+    };
+    let mut workers = tokio::task::JoinSet::new();
+    let mut albums = std::collections::VecDeque::<(BatchKey, MediaGroupBuf)>::new();
+    let mut sweep = time::interval(Duration::from_millis(BATCH_SWEEP_INTERVAL_MS));
+    sweep.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut receipt_retry = time::interval(Duration::from_secs(30));
+    receipt_retry.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut listener_finished = false;
+    let result = loop {
+        while workers.len() < MAX_HANDLERS {
+            let Some((key, buf)) = albums.pop_front() else {
+                break;
+            };
+            let bot = bridge.bot.clone();
+            workers.spawn(async move {
+                flush_batch(&bot, key.chat_id, buf).await;
+            });
+        }
+        tokio::select! {
+            signal = &mut quit => break signal.map_err(|e| e.to_string()),
+            exit = &mut dispatch => break Err(format!("Telegram dispatcher stopped unexpectedly: {exit:?}")),
+            _ = &mut listener_done => {
+                listener_finished = true;
+                break Err("ZMQ listener stopped unexpectedly".into());
+            }
+            Some(exit) = workers.join_next() => check_worker(exit),
+            _ = sweep.tick(), if albums.is_empty() => albums.extend(drain_expired(&bridge.batcher).await),
+            _ = receipt_retry.tick() => retry_pending_receipt(&bridge.receipts),
+            Some(frames) = rx.recv(), if workers.len() < MAX_HANDLERS => {
+                spawn_message(&mut workers, &bridge, frames);
+            }
+        }
+    };
+
+    info!("Stopping telegram_zmq_bot and draining accepted work");
+    rx.close();
+    // During client initialization/backoff there is no active dispatcher to stop.
+    let dispatch_stop = stop_dispatch.shutdown();
+    if dispatch_stop.is_err() {
+        dispatch.abort();
+    }
+    let finish = async {
+        while let Some(frames) = rx.recv().await {
+            if workers.len() >= MAX_HANDLERS {
+                if let Some(exit) = workers.join_next().await {
+                    check_worker(exit);
+                }
+            }
+            spawn_message(&mut workers, &bridge, frames);
+        }
+        while let Some(exit) = workers.join_next().await {
+            check_worker(exit);
+        }
+        albums.extend(bridge.batcher.lock().await.drain());
+        for (key, buf) in albums {
+            if workers.len() >= MAX_HANDLERS {
+                if let Some(exit) = workers.join_next().await {
+                    check_worker(exit);
+                }
+            }
+            let bot = bridge.bot.clone();
+            workers.spawn(async move { flush_batch(&bot, key.chat_id, buf).await });
+        }
+        while let Some(exit) = workers.join_next().await {
+            check_worker(exit);
+        }
+        retry_pending_receipt(&bridge.receipts);
+        if let Ok(wait) = dispatch_stop {
+            wait.await;
+        }
+    };
+    if time::timeout(DRAIN_TIMEOUT, finish).await.is_err() {
+        warn!("Shutdown deadline reached with unfinished work. Acknowledged publishers can replay their delivery IDs");
+    }
+    dispatch.abort();
+    workers.shutdown().await;
+    // Closing the reply channel lets the listener send final ACKs before leaving.
+    drop(bridge);
+    listener.thread().unpark();
+    if !listener_finished {
+        let _ = time::timeout(Duration::from_secs(2), listener_done).await;
+    }
+    shutdown.store(true, Ordering::Release);
+    listener.thread().unpark();
+    if listener.join().is_err() {
+        return Err("ZMQ listener panicked".into());
+    }
+    result
+}
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    setup_logger();
+    match run().await {
+        Ok(()) => {
+            info!("telegram_zmq_bot stopped");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            error!("{error}. Exiting for service-manager restart");
+            // Keep repeated worker failures below systemd's start-rate limit.
+            time::sleep(Duration::from_secs(5)).await;
+            std::process::ExitCode::FAILURE
         }
     }
-    dispatch_task.abort();
-
-    // Signal the ZMQ thread to stop and wait for it
-    shutdown_flag.store(true, Ordering::Release);
-    info!("Waiting for ZMQ thread to exit...");
-    if let Err(e) = zmq_handle.join() {
-        error!("ZMQ thread panicked: {:?}", e);
-    }
-
-    info!("telegram_zmq_bot has shut down gracefully");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
 
     #[test]
     fn truncate_ascii() {
@@ -1419,11 +1224,17 @@ mod tests {
         {
             let mut map = state.lock().await;
             map.insert(
-                BatchKey { group_id: "past".to_string(), chat_id: 1 },
+                BatchKey {
+                    group_id: "past".to_string(),
+                    chat_id: 1,
+                },
                 mk_buf(2, Instant::now() - Duration::from_secs(1)),
             );
             map.insert(
-                BatchKey { group_id: "future".to_string(), chat_id: 1 },
+                BatchKey {
+                    group_id: "future".to_string(),
+                    chat_id: 1,
+                },
                 mk_buf(2, Instant::now() + Duration::from_secs(30)),
             );
         }
@@ -1433,7 +1244,10 @@ mod tests {
         // Map still contains the future entry.
         let map = state.lock().await;
         assert_eq!(map.len(), 1);
-        assert!(map.contains_key(&BatchKey { group_id: "future".to_string(), chat_id: 1 }));
+        assert!(map.contains_key(&BatchKey {
+            group_id: "future".to_string(),
+            chat_id: 1
+        }));
     }
 
     // 9. Empty buffer → Empty decision.
@@ -1451,7 +1265,11 @@ mod tests {
         buf.photos.insert(1, mk_photo(1, ""));
         buf.photos.insert(0, mk_photo(0, "primary"));
         match plan_flush(buf, 42) {
-            FlushDecision::Album { items, caption_index, chat_id } => {
+            FlushDecision::Album {
+                items,
+                caption_index,
+                chat_id,
+            } => {
                 assert_eq!(items.len(), 2);
                 assert_eq!(items[0].index, 0);
                 assert_eq!(items[1].index, 1);
@@ -1470,7 +1288,11 @@ mod tests {
         buf.photos.insert(2, mk_photo(2, ""));
         buf.photos.insert(0, mk_photo(0, "primary"));
         match plan_flush(buf, 7) {
-            FlushDecision::Album { items, caption_index, chat_id } => {
+            FlushDecision::Album {
+                items,
+                caption_index,
+                chat_id,
+            } => {
                 assert_eq!(items.len(), 2);
                 assert_eq!(items[0].index, 0);
                 assert_eq!(items[1].index, 2);
@@ -1504,7 +1326,10 @@ mod tests {
         {
             let mut map = state.lock().await;
             map.insert(
-                BatchKey { group_id: "exactly-now".to_string(), chat_id: 1 },
+                BatchKey {
+                    group_id: "exactly-now".to_string(),
+                    chat_id: 1,
+                },
                 mk_buf(2, now),
             );
         }
@@ -1545,7 +1370,11 @@ mod tests {
         buf.photos.insert(1, mk_photo(1, "wide"));
         buf.photos.insert(2, mk_photo(2, "wider"));
         match plan_flush(buf, 5) {
-            FlushDecision::Album { items, caption_index, chat_id } => {
+            FlushDecision::Album {
+                items,
+                caption_index,
+                chat_id,
+            } => {
                 assert_eq!(items.len(), 2);
                 assert_eq!(items[0].index, 1);
                 assert_eq!(items[1].index, 2);
@@ -1585,11 +1414,46 @@ mod tests {
             file.write_all(b"{\"delivery_id\":\"interrupted").unwrap();
             file.sync_data().unwrap();
         }
-        let store = DeliveryReceiptStore::open(path).unwrap();
-        assert_eq!(store.matching("delivery-1", 7, "critical page"), Some(true));
-        assert_eq!(store.matching("delivery-1", 7, "changed"), Some(false));
-        assert_eq!(store.matching("unknown", 7, "critical page"), None);
+        let mut store = DeliveryReceiptStore::open(path).unwrap();
+        assert_eq!(
+            store.matching("delivery-1", 7, "critical page").unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            store.matching("delivery-1", 7, "changed").unwrap(),
+            Some(false)
+        );
+        assert_eq!(store.matching("unknown", 7, "critical page").unwrap(), None);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn send_message_envelope_requires_the_right_action_and_accepts_trailing_metadata() {
+        let msg = parse_command(br#"["ok","send_message",{"text":"hello"},42]"#).unwrap();
+        assert_eq!(msg.text, "hello");
+        assert!(parse_command(br#"["ok","delivery_ack",{"text":"do not send"}]"#).is_err());
+        assert!(parse_command(b"[42]").is_err());
+    }
+
+    #[tokio::test]
+    async fn saturated_album_buffer_preserves_existing_groups_and_sends_overflow_individually() {
+        let state = new_batcher();
+        for i in 0..MAX_PENDING_ALBUMS {
+            assert!(
+                enqueue_or_complete(&state, i.to_string(), 7, 2, 0, "p".into(), "".into())
+                    .await
+                    .is_none()
+            );
+        }
+        let single = enqueue_or_complete(&state, "next".into(), 7, 2, 0, "p".into(), "".into())
+            .await
+            .unwrap();
+        assert_eq!(single.photos.len(), 1);
+        assert_eq!(state.lock().await.len(), MAX_PENDING_ALBUMS);
+        let complete = enqueue_or_complete(&state, "0".into(), 7, 2, 1, "q".into(), "".into())
+            .await
+            .unwrap();
+        assert_eq!(complete.photos.len(), 2);
     }
 
     #[test]

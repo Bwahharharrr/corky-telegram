@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-import zmq
-import json
 import argparse
-import time
-from json import dumps
-import binascii
+import json
+import os
+from pathlib import Path
+import sys
+
+if __name__ == "__main__" and sys.prefix == sys.base_prefix:
+    # Direct invocation uses the project's dependencies when its venv exists.
+    project_python = Path(__file__).resolve().parent / ".venv" / "bin" / "python"
+    if project_python.is_file():
+        os.execv(project_python, [str(project_python), *sys.argv])
+
+import zmq
+
 
 def send_message(destination="telegram", chat_id=None, subscriber_list=None, text="Test message", 
                  status="ok", action="send_message", endpoint="tcp://127.0.0.1:6565", debug=False,
@@ -23,19 +31,6 @@ def send_message(destination="telegram", chat_id=None, subscriber_list=None, tex
         debug: Enable extra debugging information
         image_path: Optional path to an image file to send with the message
     """
-    context = zmq.Context()
-    
-    # Create a DEALER socket to match the Rust app
-    socket = context.socket(zmq.DEALER)
-    
-    # Set identity for this client - using setsockopt instead of set_identity
-    sender_identity = b"test-client"
-    socket.setsockopt(zmq.IDENTITY, sender_identity)
-    
-    # Connect to the endpoint
-    print(f"Connecting to {endpoint}")
-    socket.connect(endpoint)
-    
     # Create the data payload
     data = {"text": text}
     if chat_id is not None:
@@ -45,36 +40,22 @@ def send_message(destination="telegram", chat_id=None, subscriber_list=None, tex
     if image_path is not None:
         data["image_path"] = image_path
     
-    # Format in the structure as [status, action, data]
-    message = [status, action, data]
-    
-    # Convert to JSON string
-    msg = dumps(message, default=str)
-    
-    # Destination must be the identity of the recipient
-    dest_bytes = str.encode(destination)
-    
+    frames = [destination.encode(), json.dumps([status, action, data], default=str).encode()]
     if debug:
-        print(f"Sender identity: {sender_identity}")
-        print(f"Destination: {destination}")
-        print(f"Message payload: {msg}")
-    
-    # Send multipart message: [destination, message]
-    frames = [dest_bytes, str.encode(msg)]
-    print(f"Sending multipart message to {destination}")
-    
-    if debug:
-        print(f"Frame count: {len(frames)}")
-        for i, frame in enumerate(frames):
-            print(f"  Frame {i}: {frame}")
-    
-    socket.send_multipart(frames)
-    
-   
-    # Close the socket
-    socket.close()
-    context.term()
-    print("Message sent successfully")
+        print(f"Sending frames: {frames!r}")
+
+    with zmq.Context() as context, context.socket(zmq.DEALER) as socket:
+        socket.setsockopt(zmq.IDENTITY, b"test-client")
+        socket.setsockopt(zmq.IMMEDIATE, 1)
+        socket.setsockopt(zmq.SNDTIMEO, 3000)
+        socket.setsockopt(zmq.LINGER, 1000)
+        socket.connect(endpoint)
+        try:
+            socket.send_multipart(frames)
+        except zmq.Again:
+            raise SystemExit(f"Timed out sending to the ZMQ broker at {endpoint}") from None
+    print(f"Submitted message for {destination} to the ZMQ broker")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Send a message to Telegram bot via ZMQ')
