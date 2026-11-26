@@ -6,6 +6,10 @@ use chrono::Local;
 use std::{fs, path::PathBuf, collections::HashMap, thread};
 use tokio::{signal, sync::mpsc::{unbounded_channel}, time};
 
+// NEW: dptree for branching handlers and UpdateFilterExt for filter_channel_post
+use dptree;
+use teloxide::dispatching::UpdateFilterExt;
+
 mod config {
     use super::*;
     use dirs;
@@ -60,7 +64,7 @@ mod commands {
         Help,
     }
 
-    /// Handle incoming Telegram commands
+    /// Handle incoming Telegram commands (DMs / groups / supergroups)
     pub async fn handle(bot: Bot, msg: Message, cmd: Command) -> ResponseResult<()> {
         let (display_name, username, user_id) = extract_user_info(&msg);
         let response = match cmd {
@@ -86,6 +90,60 @@ mod commands {
             response
         );
 
+        Ok(())
+    }
+
+    /// NEW: Handle channel posts (posts in channels are NOT `message`, they are `channel_post`)
+    pub async fn handle_channel_post(bot: Bot, post: Message) -> ResponseResult<()> {
+        let chat_id = post.chat.id;
+
+        // Channel posts typically have text; parse it either as a command or by manual prefix check.
+        if let Some(text) = post.text() {
+            // Try BotCommands parser first (works for "/id" and "/help")
+            match Command::parse(text, "") {
+                Ok(Command::Id) => {
+                    bot.send_message(chat_id, chat_id.to_string()).await?;
+                    info!(
+                        "{} | CHANNEL cmd /id responded with chat id {}",
+                        Local::now().format("%Y-%m-%d %H:%M:%S"),
+                        chat_id
+                    );
+                    return Ok(());
+                }
+                Ok(Command::Help) => {
+                    let help_text = Command::descriptions().to_string();
+                    bot.send_message(chat_id, help_text.clone()).await?;
+                    info!(
+                        "{} | CHANNEL cmd /help responded with help",
+                        Local::now().format("%Y-%m-%d %H:%M:%S")
+                    );
+                    return Ok(());
+                }
+                Err(_) => {
+                    // Fallback: manual prefix check (covers cases where parser might not trigger)
+                    if text.starts_with("/id") {
+                        bot.send_message(chat_id, chat_id.to_string()).await?;
+                        info!(
+                            "{} | CHANNEL manual '/id' responded with chat id {}",
+                            Local::now().format("%Y-%m-%d %H:%M:%S"),
+                            chat_id
+                        );
+                        return Ok(());
+                    }
+                    if text.starts_with("/help") {
+                        let help_text = Command::descriptions().to_string();
+                        bot.send_message(chat_id, help_text.clone()).await?;
+                        info!(
+                            "{} | CHANNEL manual '/help' responded with help",
+                            Local::now().format("%Y-%m-%d %H:%M:%S")
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        // No action for non-text posts or unrelated text; silently ignore.
         Ok(())
     }
 
@@ -510,10 +568,21 @@ async fn main() {
         });
     }
 
-    // Telegram command dispatcher (no internal CTRL+C handler)
-    let handler = Update::filter_message()
+    // ── Dispatcher wiring ────────────────────────────────────────────────────
+    // 1) DM/group/supergroup: slash-commands parsed by teloxide
+    let message_handler = Update::filter_message()
         .filter_command::<commands::Command>()
         .endpoint(commands::handle);
+
+    // 2) Channel posts: MUST be handled separately; parse text manually or via BotCommands::parse
+    let channel_post_handler = Update::filter_channel_post()
+        .endpoint(commands::handle_channel_post);
+
+    // 3) Combine both branches
+    let handler = dptree::entry()
+        .branch(message_handler)
+        .branch(channel_post_handler);
+
     let mut dispatcher = Dispatcher::builder(bot.clone(), handler).build();
     let _dispatch_task = tokio::spawn(async move {
         dispatcher.dispatch().await;
