@@ -6,41 +6,23 @@ This bot has been tested and is compatible with [corky-service-zmq](https://gith
 
 ## Installation
 
-The `install.sh` script performs the following actions:
+Configure your bot token and chat IDs in `~/.corky/config.toml` under `[telegram]`. From this checkout, run the following command with the Qubes-aware version of the Corky CLI installed.
 
-1. Sets up a configuration directory at `~/.corky/`
-2. Creates a configuration file based on `example_config.toml`
-3. Validates the configuration to ensure required fields are set
-4. Builds the release version of the application
-5. Installs the application as either a user-level or system-level systemd service
-6. Enables and starts the service
-
-To install:
-
-```bash
-./install.sh
+```sh
+corky install
 ```
 
-During installation, you will be prompted to:
-- Edit your configuration file with your Telegram bot token and chat IDs
-- Choose between user-level or system-level installation
+The `./install.sh` wrapper runs the same command. Corky builds the release with Cargo's cache and installs the executable at `/usr/local/bin/corky-telegram`. Run the command again to deploy source changes.
+
+On a systemd AppVM where QubesDB reports `AppVM` and `rw-only`, Corky writes the service unit to `/usr/local/lib/systemd/system` and checks the executable boot hook at `/rw/config/rc.local.d/corky-telegram.rc`. Reinstallation repairs a missing or outdated hook. Each qube start runs the installed binary. Preview an installation with `corky install --dry-run`. [QubesDB guest settings](https://doc.qubes-os.org/en/latest/developer/debugging/vm-interface.html#keys-exposed-by-dom0-to-vm) · [Qubes startup scripts](https://doc.qubes-os.org/en/latest/user/advanced-topics/config-files.html#qubes-specific-vm-config-files)
 
 ## Uninstallation
 
-The `uninstall.sh` script performs the following actions:
-
-1. Stops the running service
-2. Disables the service from starting at boot
-3. Removes the service file
-4. Reloads systemd configuration
-
-To uninstall:
-
-```bash
-./uninstall.sh
+```sh
+corky uninstall
 ```
 
-**Note:** The uninstall script does not remove the bot executable or configuration files.
+The `./uninstall.sh` wrapper runs the same command. Uninstall stops and disables the service, then removes the installed binary, its service unit and its Qubes boot hook. Your bot configuration and delivery receipts stay in your home directory.
 
 ## Service Management
 

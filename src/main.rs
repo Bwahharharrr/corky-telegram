@@ -755,7 +755,7 @@ async fn process_zmq_message(
             vec![cid]
         } else if let Some(list_name) = cmd.subscriber_list.as_ref() {
             if let Some(subs) = settings.subscriber_lists.get(list_name) {
-                subs.iter().copied().collect()
+                subs.to_vec()
             } else {
                 warn!("Subscriber list '{}' not found; using owner_chat_id", list_name);
                 vec![settings.owner_chat_id]
@@ -1027,7 +1027,6 @@ fn setup_logger() {
 async fn main() {
     // Initialize custom logger
     setup_logger();
-    info!("Starting telegram_zmq_bot…");
 
     // Load config
     let app_config = match config::AppConfig::load() {
@@ -1042,6 +1041,14 @@ async fn main() {
 
     // Create bot
     let bot = Bot::new(&settings.bot_token);
+    let username = match time::timeout(Duration::from_secs(5), bot.get_me().send()).await {
+        Ok(Ok(me)) => me.user.username,
+        _ => None,
+    };
+    match username {
+        Some(username) => info!("Starting telegram_zmq_bot (@{username} )"),
+        None => info!("Starting telegram_zmq_bot (username unavailable)"),
+    }
     let receipt_path = match delivery_receipts_path(&settings) {
         Ok(path) => path,
         Err(error) => {
