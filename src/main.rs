@@ -1173,6 +1173,19 @@ mod tests {
     use std::fs::OpenOptions;
 
     #[test]
+    fn channel_commands_require_an_exact_name_and_the_addressed_bot() {
+        use commands::Command;
+        use teloxide::utils::command::BotCommands;
+
+        let parse = |text| Command::parse(text, "CorkyBot");
+        assert!(matches!(parse("/id"), Ok(Command::Id)));
+        assert!(matches!(parse("/help@CorkyBot"), Ok(Command::Help)));
+        for other in ["/identity", "/helpdesk", "/id@OtherBot"] {
+            assert!(parse(other).is_err(), "unexpected command {other}");
+        }
+    }
+
+    #[test]
     fn truncate_ascii() {
         assert_eq!(truncate_str("hello world", 5), "hello");
     }
