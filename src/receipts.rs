@@ -17,6 +17,10 @@ pub(crate) struct DeliveryReceipt {
     pub chat_id: i64,
     pub text: String,
     pub delivered_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telegram_message_id: Option<i32>,
 }
 
 pub(crate) struct DeliveryReceiptStore {
@@ -95,6 +99,7 @@ impl DeliveryReceiptStore {
         delivery_id: &str,
         chat_id: i64,
         text: &str,
+        image_filename: Option<&str>,
     ) -> Result<Option<bool>> {
         self.flush_pending()?;
         if self.file.metadata()?.len() != self.durable_len {
@@ -118,7 +123,11 @@ impl DeliveryReceiptStore {
         if receipt.delivery_id != delivery_id {
             return Err("receipt file changed while the bot was running".into());
         }
-        Ok(Some(receipt.chat_id == chat_id && receipt.text == text))
+        Ok(Some(
+            receipt.chat_id == chat_id
+                && receipt.text == text
+                && receipt.image_filename.as_deref() == image_filename,
+        ))
     }
 
     pub fn record(&mut self, receipt: DeliveryReceipt) -> Result<()> {
@@ -178,20 +187,31 @@ mod tests {
             delivery_id: id.into(),
             chat_id: 7,
             text: "page".into(),
+            image_filename: None,
+            telegram_message_id: None,
             delivered_at_ms: 10,
         };
         store.record(record("first")).unwrap();
         // A read-only descriptor forces a real write failure without filling the disk.
         let writable = std::mem::replace(&mut store.file, File::open(&path).unwrap());
         assert!(store.record(record("second")).is_err());
-        assert!(store.matching("second", 7, "page").is_err());
+        assert!(store.matching("second", 7, "page", None).is_err());
         store.file = writable;
         store.file.write_all(b"{\"interrupted\":").unwrap();
-        assert_eq!(store.matching("second", 7, "page").unwrap(), Some(true));
+        assert_eq!(
+            store.matching("second", 7, "page", None).unwrap(),
+            Some(true)
+        );
         drop(store);
         let mut reopened = DeliveryReceiptStore::open(path.clone()).unwrap();
-        assert_eq!(reopened.matching("first", 7, "page").unwrap(), Some(true));
-        assert_eq!(reopened.matching("second", 7, "page").unwrap(), Some(true));
+        assert_eq!(
+            reopened.matching("first", 7, "page", None).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            reopened.matching("second", 7, "page", None).unwrap(),
+            Some(true)
+        );
         assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 2);
         drop(reopened);
         fs::remove_file(&path).unwrap();

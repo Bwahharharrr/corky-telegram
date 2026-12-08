@@ -577,21 +577,39 @@ async fn process_acknowledged_message(
             detail: Some("delivery_id must not be empty".to_string()),
         };
     }
-    if cmd.image_path.is_some() || cmd.subscriber_list.is_some() {
+    if cmd.subscriber_list.is_some()
+        || cmd.media_group_id.is_some()
+        || cmd.media_group_size.is_some()
+        || cmd.media_group_index.is_some()
+        || (cmd.image_path.is_some() && cmd.chat_id.is_none())
+    {
         return DeliveryAck {
             delivery_id,
             status: DeliveryAckStatus::PermanentFailure,
             detail: Some(
-                "acknowledged delivery supports one text chat; images and subscriber lists remain legacy"
+                "acknowledged delivery requires one recipient for a single text or captioned photo"
                     .to_string(),
             ),
         };
     }
     let chat_id = cmd.chat_id.unwrap_or(settings.owner_chat_id);
+    let image_filename = cmd
+        .image_path
+        .as_deref()
+        .and_then(|path| Path::new(path).file_name()?.to_str());
+    if cmd.image_path.is_some() && image_filename.is_none() {
+        return DeliveryAck {
+            delivery_id,
+            status: DeliveryAckStatus::PermanentFailure,
+            detail: Some("invalid photo filename".into()),
+        };
+    }
     // Serialize each acknowledged identity through the receipt store. This
     // prevents two concurrent redeliveries from both reaching Telegram.
     let mut store = receipts.lock().await;
-    match tokio::task::block_in_place(|| store.matching(&delivery_id, chat_id, &cmd.text)) {
+    match tokio::task::block_in_place(|| {
+        store.matching(&delivery_id, chat_id, &cmd.text, image_filename)
+    }) {
         Err(error) => {
             error!("Cannot check delivery receipts: {error}");
             return DeliveryAck {
@@ -616,17 +634,42 @@ async fn process_acknowledged_message(
         }
         Ok(None) => {}
     }
-    if let Err(error) = send_to_chat_with_retry_result(bot, ChatId(chat_id), &cmd.text).await {
-        return DeliveryAck {
-            delivery_id,
-            status: error.status(),
-            detail: Some(error.detail()),
-        };
-    }
+    let chat = ChatId(chat_id);
+    let result = if let Some(path) = &cmd.image_path {
+        if !Path::new(path).is_file() {
+            return DeliveryAck {
+                delivery_id,
+                status: DeliveryAckStatus::RetryableFailure,
+                detail: Some("photo unavailable".into()),
+            };
+        }
+        send_with_retry("photo", chat, Duration::from_secs(60), || {
+            bot.send_photo(chat, InputFile::file(path))
+                .caption(&cmd.text)
+        })
+        .await
+    } else {
+        send_with_retry("message", chat, Duration::from_secs(30), || {
+            bot.send_message(chat, &cmd.text)
+        })
+        .await
+    };
+    let message = match result {
+        Ok(message) => message,
+        Err(error) => {
+            return DeliveryAck {
+                delivery_id,
+                status: error.status(),
+                detail: Some(error.detail()),
+            }
+        }
+    };
     let receipt = DeliveryReceipt {
         delivery_id: delivery_id.clone(),
         chat_id,
         text: cmd.text.clone(),
+        image_filename: image_filename.map(str::to_owned),
+        telegram_message_id: Some(message.id.0),
         delivered_at_ms: current_epoch_ms(),
     };
     match tokio::task::block_in_place(|| store.record(receipt)) {
@@ -1390,6 +1433,100 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acknowledged_photo_records_identity_and_replays_without_another_request() {
+        use std::{io::Read, net::TcpListener};
+        let root = std::env::temp_dir().join(format!(
+            "corky-photo-{}-{}",
+            std::process::id(),
+            current_epoch_ms()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let image = root.join("sample.png");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bot = Bot::new("test").set_api_url(
+            format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+        );
+        let api = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n = socket.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                raw.extend_from_slice(&chunk[..n]);
+                let request = String::from_utf8_lossy(&raw);
+                if let Some((headers, body)) = request.split_once("\r\n\r\n") {
+                    let complete = headers
+                        .lines()
+                        .find_map(|s| {
+                            s.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .and_then(|n| n.parse::<usize>().ok())
+                        })
+                        .is_some_and(|len| body.len() >= len);
+                    if complete || raw.ends_with(b"0\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+            let request = String::from_utf8_lossy(&raw);
+            assert!(request
+                .lines()
+                .next()
+                .unwrap()
+                .to_lowercase()
+                .contains("/sendphoto"));
+            assert!(request.contains("Chart caption") && request.contains("sample.png"));
+            let body = r#"{"ok":true,"result":{"message_id":783,"date":1700000000,"chat":{"id":-42,"type":"supergroup","title":"Fixture"},"photo":[{"file_id":"f","file_unique_id":"u","width":1,"height":1}],"caption":"Chart caption"}}"#;
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        });
+        let path = root.join("receipts.jsonl");
+        let receipts = Arc::new(Mutex::new(
+            DeliveryReceiptStore::open(path.clone()).unwrap(),
+        ));
+        let settings: config::TelegramSettings =
+            serde_json::from_value(serde_json::json!({"bot_token":"test","owner_chat_id":1}))
+                .unwrap();
+        let mut cmd:ZmqMessage=serde_json::from_value(serde_json::json!({"chat_id":-42,"delivery_id":"sample","text":"Chart caption","image_path":image})).unwrap();
+        assert!(matches!(
+            process_acknowledged_message(&bot, &settings, &receipts, &cmd)
+                .await
+                .status,
+            DeliveryAckStatus::RetryableFailure
+        ));
+        fs::write(&image, b"fixture").unwrap();
+        let ack = process_acknowledged_message(&bot, &settings, &receipts, &cmd).await;
+        assert!(
+            matches!(ack.status, DeliveryAckStatus::Delivered),
+            "{:?}",
+            ack.detail
+        );
+        api.join().unwrap();
+        fs::remove_file(&image).unwrap();
+        let retry = process_acknowledged_message(&bot, &settings, &receipts, &cmd).await;
+        assert_eq!(retry.detail.as_deref(), Some("already delivered"));
+        cmd.image_path = Some(root.join("other.png").to_string_lossy().to_string());
+        assert!(matches!(
+            process_acknowledged_message(&bot, &settings, &receipts, &cmd)
+                .await
+                .status,
+            DeliveryAckStatus::PermanentFailure
+        ));
+        let raw = fs::read_to_string(path).unwrap();
+        assert_eq!(raw.lines().count(), 1);
+        let receipt: DeliveryReceipt = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(receipt.telegram_message_id, Some(783));
+        assert_eq!(receipt.image_filename.as_deref(), Some("sample.png"));
+        drop(receipts);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn delivery_receipt_replay_deduplicates_and_binds_content() {
         let root = std::env::temp_dir().join(format!(
@@ -1405,6 +1542,8 @@ mod tests {
                     delivery_id: "delivery-1".to_string(),
                     chat_id: 7,
                     text: "critical page".to_string(),
+                    image_filename: None,
+                    telegram_message_id: None,
                     delivered_at_ms: 10,
                 })
                 .unwrap();
@@ -1416,14 +1555,19 @@ mod tests {
         }
         let mut store = DeliveryReceiptStore::open(path).unwrap();
         assert_eq!(
-            store.matching("delivery-1", 7, "critical page").unwrap(),
+            store
+                .matching("delivery-1", 7, "critical page", None)
+                .unwrap(),
             Some(true)
         );
         assert_eq!(
-            store.matching("delivery-1", 7, "changed").unwrap(),
+            store.matching("delivery-1", 7, "changed", None).unwrap(),
             Some(false)
         );
-        assert_eq!(store.matching("unknown", 7, "critical page").unwrap(), None);
+        assert_eq!(
+            store.matching("unknown", 7, "critical page", None).unwrap(),
+            None
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

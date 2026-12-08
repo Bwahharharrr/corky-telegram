@@ -126,7 +126,7 @@ python3 -m venv .venv
 
 Once the environment exists, `./test.py` also uses it when launched from the system Python.
 
-The bridge expects a separately running broker at `telegram.zmq_endpoint` (default `tcp://127.0.0.1:6565`). Telegram commands work while the broker is offline. The sender reports submission to the broker. To confirm delivery, include a stable `delivery_id` on a single text message and wait for its `delivery_ack`. Retry an unacknowledged message with the same ID and content.
+The bridge expects a separately running broker at `telegram.zmq_endpoint` (default `tcp://127.0.0.1:6565`). Telegram commands work while the broker is offline. The sender reports submission to the broker. To confirm delivery, include a stable `delivery_id` on a single text message or a photo with a caption and an explicit chat ID and wait for its `delivery_ack`. Retry an unacknowledged message with the same ID, caption, recipient and immutable image filename. Photo receipts include the Telegram message ID and image filename.
 
 ZMQ frames can be up to 128 KiB. The bridge processes up to 16 deliveries concurrently. When all 256 partial-album slots are occupied, the bot sends photos for new albums individually.
 
