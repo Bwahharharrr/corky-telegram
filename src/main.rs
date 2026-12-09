@@ -1,7 +1,7 @@
-use chrono::Local;
+use chrono::Utc;
 use log::{error, info, warn, Level, LevelFilter, Metadata, Record};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -101,44 +101,26 @@ mod commands {
 
     /// Handle incoming Telegram commands
     pub async fn handle(bot: Bot, msg: Message, cmd: Command) -> Result<(), SendFailure> {
-        let (display_name, username, user_id) = extract_user_info(&msg);
-        let response = match cmd {
+        let command = match cmd {
             Command::Id => {
                 let chat_id = msg.chat.id;
                 send_to_chat_with_retry_result(&bot, chat_id, &chat_id.to_string()).await?;
-                format!("Chat ID: {}", chat_id)
+                "id"
             }
             Command::Help => {
-                let help_text = Command::descriptions().to_string();
-                send_to_chat_with_retry_result(&bot, msg.chat.id, &help_text).await?;
-                format!("Help: {}", help_text)
+                send_to_chat_with_retry_result(
+                    &bot,
+                    msg.chat.id,
+                    &Command::descriptions().to_string(),
+                )
+                .await?;
+                "help"
             }
         };
-
-        info!(
-            "{} | User {} (@{}) id={} invoked {:?}, responded with: {}",
-            Local::now().format("%Y-%m-%d %H:%M:%S"),
-            display_name,
-            username,
-            user_id,
-            cmd,
-            response
-        );
-
+        info!("telegram command responded command={command}");
         Ok(())
     }
 
-    /// Extract user display name, username, and ID from a Message
-    fn extract_user_info(msg: &Message) -> (String, String, String) {
-        if let Some(user) = &msg.from {
-            let name = user.first_name.clone();
-            let uname = user.username.clone().unwrap_or_else(|| "unknown".into());
-            let uid = user.id.to_string();
-            (name, uname, uid)
-        } else {
-            ("unknown".into(), "unknown".into(), "unknown".into())
-        }
-    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -194,6 +176,48 @@ struct DeliveryAck {
     detail: Option<String>,
 }
 
+impl DeliveryAck {
+    fn outcome(&self) -> &'static str {
+        match (&self.status, self.detail.as_deref()) {
+            (DeliveryAckStatus::Delivered, Some("already delivered")) => "existing_receipt",
+            (DeliveryAckStatus::Delivered, _) => "delivered",
+            (_, Some("delivery_id reused with different content")) => "identity_conflict",
+            (_, Some("photo unavailable")) => "photo_unavailable",
+            (_, Some(reason)) if reason.starts_with("receipt lookup failed:") => {
+                "receipt_lookup_failed"
+            }
+            (_, Some(reason))
+                if reason
+                    .starts_with("Telegram accepted message but receipt persistence failed;") =>
+            {
+                "receipt_write_uncertain"
+            }
+            (DeliveryAckStatus::RetryableFailure, _) => "retryable_failure",
+            (DeliveryAckStatus::PermanentFailure, _) => "permanent_failure",
+        }
+    }
+    fn log_identity(&self) -> String {
+        // Chart delivery IDs also contain the private destination. The triggering alert ID
+        // already joins the gateway, renderer, evaluator and bridge journals.
+        if let Some((alert, recipient)) = self.delivery_id.rsplit_once(":chart:") {
+            if recipient.parse::<i64>().is_ok() {
+                return format!("alert_id={:?}", truncate_str(alert, 160));
+            }
+        }
+        format!("delivery_id={:?}", truncate_str(&self.delivery_id, 160))
+    }
+
+    fn log_summary(&self, photo: bool, elapsed: Duration) -> String {
+        let kind = if photo { "photo" } else { "text" };
+        format!(
+            "telegram delivery {} outcome={} kind={kind} elapsed_ms={}",
+            self.log_identity(),
+            self.outcome(),
+            elapsed.as_millis()
+        )
+    }
+}
+
 fn delivery_receipts_path(settings: &config::TelegramSettings) -> Result<PathBuf, String> {
     if let Some(path) = &settings.delivery_receipts_path {
         return Ok(path.clone());
@@ -242,6 +266,13 @@ const TELEGRAM_ALBUM_MAX: u32 = 10;
 struct BatchKey {
     group_id: String,
     chat_id: i64,
+}
+
+fn album_log_id(group: &str, chat: i64) -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    // Albums live in this process. A keyed ID joins their events without exposing either input.
+    static KEY: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    KEY.hash_one((group, chat))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -340,17 +371,16 @@ async fn enqueue_or_complete(
     image_path: String,
     caption: String,
 ) -> Option<MediaGroupBuf> {
-    let key = BatchKey {
-        group_id: group_id.clone(),
-        chat_id,
-    };
+    let album = album_log_id(&group_id, chat_id);
+    let key = BatchKey { group_id, chat_id };
     let mut map = state.lock().await;
-    let single_photo = match map.get(&key) {
-        Some(buf) => buf.expected_size != expected_size,
-        None => map.len() >= MAX_PENDING_ALBUMS,
+    let fallback = match map.get(&key) {
+        Some(buf) if buf.expected_size != expected_size => Some("size_changed"),
+        None if map.len() >= MAX_PENDING_ALBUMS => Some("queue_full"),
+        _ => None,
     };
-    if single_photo {
-        warn!("Album buffer full or inconsistent group size. Sending photo individually for chat {chat_id}");
+    if let Some(reason) = fallback {
+        warn!("telegram album single_photo album={album:016x} index={index} reason={reason}");
         return Some(MediaGroupBuf {
             expected_size,
             deadline: Instant::now(),
@@ -380,16 +410,9 @@ async fn enqueue_or_complete(
     let collected = buf.photos.len() as u32;
     if collected >= buf.expected_size {
         // Complete — remove and return for immediate flush.
-        info!(
-            "Batcher: group={} chat={} complete ({}/{}), flushing as album",
-            group_id, chat_id, collected, buf.expected_size
-        );
+        info!("telegram album assembled album={album:016x} items={collected}");
         map.remove(&key)
     } else {
-        info!(
-            "Batcher: group={} chat={} queued idx={} ({}/{})",
-            group_id, chat_id, index, collected, buf.expected_size
-        );
         None
     }
 }
@@ -406,10 +429,9 @@ async fn drain_expired(state: &BatcherState) -> Vec<(BatchKey, MediaGroupBuf)> {
     let mut out = Vec::with_capacity(expired_keys.len());
     for k in expired_keys {
         if let Some(buf) = map.remove(&k) {
-            info!(
-                "Batcher: group={} chat={} TIMEOUT ({} photos collected, expected {})",
-                k.group_id,
-                k.chat_id,
+            warn!(
+                "telegram album expired album={:016x} items={} expected={}",
+                album_log_id(&k.group_id, k.chat_id),
                 buf.photos.len(),
                 buf.expected_size
             );
@@ -422,17 +444,18 @@ async fn drain_expired(state: &BatcherState) -> Vec<(BatchKey, MediaGroupBuf)> {
 /// Flush a MediaGroupBuf: sendMediaGroup when 2..=10 unique photos, otherwise
 /// degrade to single send_photo (or skip if 0 photos). Photos sorted by index
 /// ascending; caption attached only to index=0.
-async fn flush_batch(bot: &Bot, chat_id: i64, buf: MediaGroupBuf) {
+async fn flush_batch(bot: &Bot, chat_id: i64, group: &str, buf: MediaGroupBuf) {
     let chat = ChatId(chat_id);
+    let album = album_log_id(group, chat_id);
 
     match plan_flush(buf, chat_id) {
         FlushDecision::Empty => {
-            warn!("Batcher: flush called with 0 photos; nothing to send");
+            warn!("telegram album empty album={album:016x}");
         }
         FlushDecision::SinglePhoto { photo, .. } => {
             info!(
-                "Batcher: chat={} single-photo fallback ({})",
-                chat_id, photo.image_path
+                "telegram album submitting single photo album={album:016x} index={}",
+                photo.index
             );
             send_to_chat_with_image_retry(bot, chat, &photo.caption, &photo.image_path).await;
         }
@@ -444,8 +467,7 @@ async fn flush_batch(bot: &Bot, chat_id: i64, buf: MediaGroupBuf) {
             let n = items.len() as u32;
             if n > TELEGRAM_ALBUM_MAX {
                 warn!(
-                    "Batcher: chat={} batch of {} exceeds Telegram album max {}; sending first {} only",
-                    chat_id, n, TELEGRAM_ALBUM_MAX, TELEGRAM_ALBUM_MAX
+                    "telegram album exceeds limit album={album:016x} items={n} limit={TELEGRAM_ALBUM_MAX}"
                 );
             }
 
@@ -459,8 +481,8 @@ async fn flush_batch(bot: &Bot, chat_id: i64, buf: MediaGroupBuf) {
                 let p = PathBuf::from(&entry.image_path);
                 if !p.exists() {
                     error!(
-                        "Batcher: image file missing at flush time: {}",
-                        entry.image_path
+                        "telegram album missing image album={album:016x} index={}",
+                        entry.index
                     );
                     continue;
                 }
@@ -481,28 +503,28 @@ async fn flush_batch(bot: &Bot, chat_id: i64, buf: MediaGroupBuf) {
                             .await;
                     }
                 } else {
-                    error!(
-                        "Batcher: chat={} no valid photos after file existence filtering",
-                        chat_id
-                    );
+                    error!("telegram album has no available images album={album:016x}");
                 }
                 return;
             }
 
-            send_media_group_with_retry(bot, chat, media).await;
+            send_media_group_with_retry(bot, chat, album, media).await;
         }
     }
 }
 
 /// Send an album with the same 3-retry exponential backoff as send_photo.
-async fn send_media_group_with_retry(bot: &Bot, chat: ChatId, media: Vec<InputMedia>) {
-    if send_with_retry("album", chat, Duration::from_secs(60), || {
+async fn send_media_group_with_retry(bot: &Bot, chat: ChatId, album: u64, media: Vec<InputMedia>) {
+    if let Ok(messages) = send_with_retry("album", Duration::from_secs(60), || {
         bot.send_media_group(chat, media.clone())
     })
     .await
-    .is_ok()
     {
-        info!("Sent media group to {chat} with {} photos", media.len());
+        info!(
+            "telegram album accepted album={album:016x} submitted={} returned={}",
+            media.len(),
+            messages.len()
+        );
     }
 }
 
@@ -532,8 +554,16 @@ impl Bridge {
             process_zmq_message(&self.bot, &self.settings, &self.batcher, cmd).await;
             return;
         }
+        let started = Instant::now();
         let ack =
             process_acknowledged_message(&self.bot, &self.settings, &self.receipts, &cmd).await;
+        let summary = ack.log_summary(cmd.image_path.is_some(), started.elapsed());
+        match ack.status {
+            DeliveryAckStatus::Delivered => info!("{summary}"),
+            DeliveryAckStatus::RetryableFailure | DeliveryAckStatus::PermanentFailure => {
+                warn!("{summary}")
+            }
+        }
         match delivery_ack_payload(&ack) {
             Ok(payload) => {
                 if self
@@ -545,22 +575,40 @@ impl Bridge {
                     .await
                     .is_err()
                 {
-                    warn!("ZMQ: reply channel closed before delivery acknowledgement");
+                    warn!(
+                        "delivery acknowledgement reply channel closed {}",
+                        ack.log_identity()
+                    );
                 }
             }
-            Err(error) => error!("ZMQ: {error}"),
+            Err(error) => error!(
+                "delivery acknowledgement encoding failed {} error={error}",
+                ack.log_identity()
+            ),
         }
     }
 }
 
 fn parse_command(payload: &[u8]) -> Result<ZmqMessage, String> {
-    let mut parts: Vec<serde_json::Value> =
-        serde_json::from_slice(payload).map_err(|e| format!("invalid command envelope: {e}"))?;
+    let mut parts: Vec<serde_json::Value> = serde_json::from_slice(payload).map_err(|e| {
+        format!(
+            "invalid command envelope bytes={} line={} column={} category={:?}",
+            payload.len(),
+            e.line(),
+            e.column(),
+            e.classify()
+        )
+    })?;
     if parts.len() < 3 || parts[1].as_str() != Some("send_message") {
         return Err("expected a send_message envelope".into());
     }
-    serde_json::from_value(parts[2].take())
-        .map_err(|e| format!("invalid send_message payload: {e}"))
+    serde_json::from_value(parts[2].take()).map_err(|e| {
+        format!(
+            "invalid send_message payload bytes={} category={:?}",
+            payload.len(),
+            e.classify()
+        )
+    })
 }
 
 async fn process_acknowledged_message(
@@ -611,7 +659,6 @@ async fn process_acknowledged_message(
         store.matching(&delivery_id, chat_id, &cmd.text, image_filename)
     }) {
         Err(error) => {
-            error!("Cannot check delivery receipts: {error}");
             return DeliveryAck {
                 delivery_id,
                 status: DeliveryAckStatus::RetryableFailure,
@@ -643,13 +690,13 @@ async fn process_acknowledged_message(
                 detail: Some("photo unavailable".into()),
             };
         }
-        send_with_retry("photo", chat, Duration::from_secs(60), || {
+        send_with_retry("photo", Duration::from_secs(60), || {
             bot.send_photo(chat, InputFile::file(path))
                 .caption(&cmd.text)
         })
         .await
     } else {
-        send_with_retry("message", chat, Duration::from_secs(30), || {
+        send_with_retry("message", Duration::from_secs(30), || {
             bot.send_message(chat, &cmd.text)
         })
         .await
@@ -679,7 +726,6 @@ async fn process_acknowledged_message(
             detail: None,
         },
         Err(error) => {
-            error!("Telegram accepted a message but its delivery receipt could not be written: {error}");
             let detail = format!("Telegram accepted message but receipt persistence failed; outcome uncertain: {error}");
             DeliveryAck {
                 delivery_id,
@@ -701,7 +747,7 @@ async fn process_zmq_message(
         std::slice::from_ref(id)
     } else if let Some(name) = &cmd.subscriber_list {
         let Some(list) = settings.subscriber_lists.get(name) else {
-            warn!("Subscriber list '{name}' not found");
+            warn!("telegram subscriber list missing name_bytes={}", name.len());
             send_to_chat_with_retry(
                 bot,
                 ChatId(settings.owner_chat_id),
@@ -735,7 +781,7 @@ async fn process_zmq_message(
                 )
                 .await
                 {
-                    flush_batch(bot, id, batch).await;
+                    flush_batch(bot, id, group, batch).await;
                 }
             }
             (Some(path), ..) => {
@@ -773,6 +819,34 @@ impl SendFailure {
         }
     }
 
+    fn diagnostic(&self) -> String {
+        use teloxide::{ApiError, RequestError};
+        match self {
+            Self::Timeout => "request_timeout".into(),
+            Self::Telegram(RequestError::InvalidJson { source, .. }) => format!(
+                "invalid_json line={} column={}",
+                source.line(),
+                source.column()
+            ),
+            Self::Telegram(RequestError::Network(error)) => format!(
+                "network timeout={} connect={} status={:?}",
+                error.is_timeout(),
+                error.is_connect(),
+                error.status().map(|s| s.as_u16())
+            ),
+            Self::Telegram(RequestError::Api(ApiError::Unknown(_))) => "unknown_api_error".into(),
+            Self::Telegram(RequestError::Api(ApiError::CantParseEntities(_))) => {
+                "invalid_message_entities".into()
+            }
+            Self::Telegram(RequestError::MigrateToChatId(_)) => "chat_migrated".into(),
+            Self::Telegram(RequestError::Io(error)) => format!("io kind={:?}", error.kind()),
+            Self::Telegram(RequestError::RetryAfter(delay)) => {
+                format!("rate_limited retry_seconds={}", delay.duration().as_secs())
+            }
+            Self::Telegram(RequestError::Api(error)) => error.to_string(),
+        }
+    }
+
     fn detail(&self) -> String {
         match self {
             Self::Timeout => "Telegram request timed out".into(),
@@ -786,7 +860,6 @@ impl SendFailure {
 
 async fn send_with_retry<T, R>(
     kind: &str,
-    chat: ChatId,
     timeout: Duration,
     request: impl Fn() -> R,
 ) -> Result<T, SendFailure>
@@ -812,14 +885,15 @@ where
             || wait > Duration::from_secs(60)
         {
             error!(
-                "Telegram {kind} to {chat} failed on attempt {attempt}: {}",
-                failure.detail()
+                "telegram request failed kind={kind} attempt={attempt} reason={}",
+                failure.diagnostic()
             );
             return Err(failure);
         }
         warn!(
-            "Telegram {kind} to {chat}: {}. Retrying in {wait:?}",
-            failure.detail()
+            "telegram request retry kind={kind} attempt={attempt} delay_ms={} reason={}",
+            wait.as_millis(),
+            failure.diagnostic()
         );
         time::sleep(wait).await;
         delay *= 2;
@@ -832,11 +906,15 @@ async fn send_to_chat_with_retry_result(
     chat: ChatId,
     text: &str,
 ) -> Result<(), SendFailure> {
-    send_with_retry("message", chat, Duration::from_secs(30), || {
+    let message = send_with_retry("message", Duration::from_secs(30), || {
         bot.send_message(chat, text)
     })
     .await?;
-    info!("Sent message to {chat}: {}", truncate_str(text, 30));
+    info!(
+        "telegram text accepted message_id={} text_bytes={}",
+        message.id.0,
+        text.len()
+    );
     Ok(())
 }
 
@@ -846,17 +924,21 @@ async fn send_to_chat_with_retry(bot: &Bot, chat: ChatId, text: &str) {
 
 async fn send_to_chat_with_image_retry(bot: &Bot, chat: ChatId, text: &str, image_path: &str) {
     if !Path::new(image_path).is_file() {
-        warn!("Image file missing: {image_path}. Sending text to {chat}");
+        warn!("telegram photo unavailable fallback=text");
         send_to_chat_with_retry(bot, chat, text).await;
         return;
     }
-    match send_with_retry("photo", chat, Duration::from_secs(60), || {
+    match send_with_retry("photo", Duration::from_secs(60), || {
         bot.send_photo(chat, InputFile::file(image_path))
             .caption(text)
     })
     .await
     {
-        Ok(_) => info!("Sent image to {chat}"),
+        Ok(message) => info!(
+            "telegram photo accepted message_id={} caption_bytes={}",
+            message.id.0,
+            text.len()
+        ),
         Err(SendFailure::Telegram(teloxide::RequestError::RetryAfter(_))) => {}
         Err(failure) if matches!(failure.status(), DeliveryAckStatus::PermanentFailure) => {}
         Err(_) => {
@@ -870,8 +952,43 @@ async fn send_to_chat_with_image_retry(bot: &Bot, chat: ChatId, text: &str, imag
     }
 }
 
+fn stdout_is_journal() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(stream) = std::env::var_os("JOURNAL_STREAM") else {
+            return false;
+        };
+        let Ok(fd) = std::fs::metadata("/proc/self/fd/1") else {
+            return false;
+        };
+        stream
+            .to_str()
+            .is_some_and(|s| s == format!("{}:{}", fd.dev(), fd.ino()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn journal_prefix(journal: bool, level: Level) -> &'static str {
+    if !journal {
+        return "";
+    }
+    match level {
+        Level::Error => "<3>",
+        Level::Warn => "<4>",
+        Level::Info => "<6>",
+        Level::Debug | Level::Trace => "<7>",
+    }
+}
+
 fn setup_logger() {
-    struct CustomLogger;
+    struct CustomLogger {
+        color: bool,
+        journal: bool,
+    }
     impl log::Log for CustomLogger {
         fn enabled(&self, metadata: &Metadata) -> bool {
             metadata.level() <= Level::Info
@@ -880,7 +997,14 @@ fn setup_logger() {
             if !self.enabled(record.metadata()) {
                 return;
             }
-            let message = record.args().to_string();
+            // The dispatcher reports an unrecognized update with its entire raw JSON body.
+            let message = if record.target() == "teloxide::dispatching::dispatcher"
+                && record.level() == Level::Error
+            {
+                "telegram update could not be decoded".to_owned()
+            } else {
+                record.args().to_string()
+            };
             let (color, prefix) = match record.level() {
                 Level::Error => (31, "ERROR"),
                 Level::Warn => (33, "WARN "),
@@ -890,21 +1014,53 @@ fn setup_logger() {
                 _ => (0, "INFO"),
             };
             let message = message.strip_prefix("ZMQ: ").unwrap_or(&message);
-            let _ = writeln!(
-                std::io::stdout().lock(),
-                "\x1b[{color}m{} [{prefix}] {message}\x1b[0m",
-                Local::now().format("%H:%M:%S")
-            );
+            let timestamp = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ");
+            let mut out = std::io::stdout().lock();
+            if self.color {
+                let _ = writeln!(out, "\x1b[{color}m{timestamp} [{prefix}] {message}\x1b[0m");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{}{timestamp} [{prefix}] {message}",
+                    journal_prefix(self.journal, record.level())
+                );
+            }
         }
         fn flush(&self) {}
     }
-    let _ = log::set_boxed_logger(Box::new(CustomLogger))
-        .map(|()| log::set_max_level(LevelFilter::Info));
+    let _ = log::set_boxed_logger(Box::new(CustomLogger {
+        color: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+        journal: stdout_is_journal(),
+    }))
+    .map(|()| log::set_max_level(LevelFilter::Info));
 }
 
 const MAX_HANDLERS: usize = 16;
 const MAX_PENDING_ALBUMS: usize = 256;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
+
+async fn polling_listener(bot: Bot) -> teloxide::update_listeners::Polling<Bot> {
+    match bot.get_webhook_info().await {
+        Ok(info) if info.url.is_some() => {
+            if let Err(error) = bot.delete_webhook().await {
+                warn!(
+                    "telegram webhook removal failed reason={}",
+                    SendFailure::Telegram(error).diagnostic()
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            warn!(
+                "telegram webhook inspection failed reason={}",
+                SendFailure::Telegram(error).diagnostic()
+            );
+        }
+    }
+    teloxide::update_listeners::Polling::builder(bot)
+        .timeout(Duration::from_secs(10))
+        .build()
+}
 
 fn start_dispatcher(
     bot: Bot,
@@ -926,6 +1082,11 @@ fn start_dispatcher(
     let cached = teloxide::adaptors::CacheMe::new(bot.clone());
     let mut dispatcher = Dispatcher::builder(cached.clone(), handler)
         .dependencies(dptree::deps![bot.clone()])
+        // Only /id and /help are commands. Other posts are normal traffic.
+        .default_handler(|_| async {})
+        .error_handler(Arc::new(|error: SendFailure| async move {
+            warn!("telegram command failed reason={}", error.diagnostic());
+        }))
         // Preserve per-chat ordering while bounding the number of live workers.
         .distribution_function(|update| Some(update.chat().map_or(0, |c| c.id.0.rem_euclid(16))))
         .worker_queue_size(16)
@@ -941,20 +1102,33 @@ fn start_dispatcher(
                         return;
                     };
                     info!("Starting telegram_zmq_bot (@{username} )");
-                    let listener = teloxide::update_listeners::polling_default(bot.clone()).await;
-                    let errors = LoggingErrorHandler::with_custom_text("Telegram polling error");
+                    let listener = polling_listener(bot.clone()).await;
+                    let errors = Arc::new(|error| async move {
+                        warn!(
+                            "telegram polling failed reason={}",
+                            SendFailure::Telegram(error).diagnostic()
+                        );
+                    });
                     match dispatcher
                         .try_dispatch_with_listener(listener, errors)
                         .await
                     {
                         Ok(()) => return,
                         Err(error) => {
-                            warn!("Cannot start Telegram polling: {error}. Retrying in {delay:?}")
+                            warn!(
+                                "telegram polling startup failed delay_ms={} reason={}",
+                                delay.as_millis(),
+                                SendFailure::Telegram(error).diagnostic()
+                            )
                         }
                     }
                 }
                 Ok(Err(error)) => {
-                    warn!("Telegram identity unavailable: {error}. Retrying in {delay:?}")
+                    warn!(
+                        "telegram identity unavailable delay_ms={} reason={}",
+                        delay.as_millis(),
+                        SendFailure::Telegram(error).diagnostic()
+                    )
                 }
                 Err(_) => warn!("Telegram identity request timed out. Retrying in {delay:?}"),
             }
@@ -1075,7 +1249,7 @@ async fn run() -> Result<(), String> {
             };
             let bot = bridge.bot.clone();
             workers.spawn(async move {
-                flush_batch(&bot, key.chat_id, buf).await;
+                flush_batch(&bot, key.chat_id, &key.group_id, buf).await;
             });
         }
         tokio::select! {
@@ -1121,7 +1295,7 @@ async fn run() -> Result<(), String> {
                 }
             }
             let bot = bridge.bot.clone();
-            workers.spawn(async move { flush_batch(&bot, key.chat_id, buf).await });
+            workers.spawn(async move { flush_batch(&bot, key.chat_id, &key.group_id, buf).await });
         }
         while let Some(exit) = workers.join_next().await {
             check_worker(exit);
@@ -1166,6 +1340,9 @@ async fn main() -> std::process::ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod dispatcher_log_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1524,6 +1701,17 @@ mod tests {
         fs::remove_file(&image).unwrap();
         let retry = process_acknowledged_message(&bot, &settings, &receipts, &cmd).await;
         assert_eq!(retry.detail.as_deref(), Some("already delivered"));
+
+        // Simulate a restart after the receipt data reached disk but its final newline did not.
+        drop(receipts);
+        let durable = fs::read(&path).unwrap();
+        fs::write(&path, durable.strip_suffix(b"\n").unwrap()).unwrap();
+        let receipts = Arc::new(Mutex::new(
+            DeliveryReceiptStore::open(path.clone()).unwrap(),
+        ));
+        let after_restart = process_acknowledged_message(&bot, &settings, &receipts, &cmd).await;
+        assert!(matches!(after_restart.status, DeliveryAckStatus::Delivered));
+        assert_eq!(after_restart.detail.as_deref(), Some("already delivered"));
         cmd.image_path = Some(root.join("other.png").to_string_lossy().to_string());
         assert!(matches!(
             process_acknowledged_message(&bot, &settings, &receipts, &cmd)
@@ -1611,6 +1799,153 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(complete.photos.len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bridge_logs_the_same_alert_for_replay_and_conflict_without_contacting_telegram() {
+        const ENV: &str = "CORKY_BRIDGE_LOG_TEST";
+        if std::env::var_os(ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["bridge_logs_the_same_alert_for_replay_and_conflict_without_contacting_telegram", "--nocapture"])
+                .env(ENV, "1").output().unwrap();
+            assert!(output.status.success());
+            let text = String::from_utf8(output.stdout).unwrap();
+            let lines: Vec<_> = text
+                .lines()
+                .filter(|line| line.contains("telegram delivery "))
+                .collect();
+            assert_eq!(lines.len(), 2);
+            assert!(
+                lines[0].contains("outcome=existing_receipt")
+                    && lines[1].contains("outcome=identity_conflict")
+            );
+            for line in lines {
+                assert!(
+                    line.contains("rule|BITFINEX|tBTCUSD|1h|123") && line.contains("kind=photo")
+                );
+                assert!(
+                    !line.contains("private-fixture")
+                        && !line.contains("-3987654")
+                        && !line.contains('\x1b')
+                );
+            }
+            return;
+        }
+        setup_logger();
+        let root = std::env::temp_dir().join(format!("corky-bridge-log-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let id = "rule|BITFINEX|tBTCUSD|1h|123:chart:-3987654";
+        let mut store = DeliveryReceiptStore::open(root.join("receipts.jsonl")).unwrap();
+        store
+            .record(DeliveryReceipt {
+                delivery_id: id.into(),
+                chat_id: -3987654,
+                text: "private-fixture caption".into(),
+                image_filename: Some("fixture.png".into()),
+                telegram_message_id: Some(11),
+                delivered_at_ms: 1,
+            })
+            .unwrap();
+        let (tx, mut replies) = mpsc::channel(2);
+        let settings =
+            serde_json::from_value(serde_json::json!({"bot_token":"fixture","owner_chat_id":1}))
+                .unwrap();
+        let bridge = Bridge {
+            bot: Bot::new("fixture").set_api_url("http://127.0.0.1:1".parse().unwrap()),
+            settings: Arc::new(settings),
+            receipts: Arc::new(Mutex::new(store)),
+            batcher: new_batcher(),
+            replies: tx,
+        };
+        for (caption, status) in [
+            ("private-fixture caption", "delivered"),
+            ("private-fixture changed", "permanent_failure"),
+        ] {
+            let payload = serde_json::json!(["ok","send_message",{"delivery_id":id, "chat_id":-3987654, "text":caption,"image_path":"fixture.png"}]);
+            bridge
+                .handle(vec![
+                    b"sender".to_vec(),
+                    serde_json::to_vec(&payload).unwrap(),
+                ])
+                .await;
+            let reply = replies.recv().await.unwrap();
+            assert_eq!(reply.target, b"sender");
+            let ack: serde_json::Value = serde_json::from_slice(&reply.payload).unwrap();
+            assert_eq!(ack[2]["delivery_id"], id);
+            assert_eq!(ack[2]["status"], status);
+        }
+        drop(bridge);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn correlation_logs_distinguish_replay_from_an_uncertain_receipt_and_hide_message_contents() {
+        for (status, detail, expected) in [
+            (DeliveryAckStatus::Delivered, None, "delivered"),
+            (
+                DeliveryAckStatus::Delivered,
+                Some("already delivered"),
+                "existing_receipt",
+            ),
+            (
+                DeliveryAckStatus::PermanentFailure,
+                Some("delivery_id reused with different content"),
+                "identity_conflict",
+            ),
+            (
+                DeliveryAckStatus::RetryableFailure,
+                Some("Telegram accepted message but receipt persistence failed; /private-fixture"),
+                "receipt_write_uncertain",
+            ),
+            (
+                DeliveryAckStatus::RetryableFailure,
+                Some("receipt lookup failed: private-fixture"),
+                "receipt_lookup_failed",
+            ),
+            (
+                DeliveryAckStatus::RetryableFailure,
+                Some("private-fixture"),
+                "retryable_failure",
+            ),
+        ] {
+            let ack = DeliveryAck {
+                delivery_id: "brby|ETH|1h|123\nline".into(),
+                status,
+                detail: detail.map(str::to_string),
+            };
+            let line = ack.log_summary(true, Duration::from_millis(37));
+            assert!(
+                line.contains(expected)
+                    && line.contains("elapsed_ms=37")
+                    && line.contains("kind=photo")
+            );
+            assert!(
+                line.contains("brby|ETH|1h|123")
+                    && !line.contains("private-fixture")
+                    && !line.contains('\n')
+            );
+        }
+        let chart = DeliveryAck {
+            delivery_id: "rule|BITFINEX|tBTCUSD|1h|123:chart:-3987654".into(),
+            status: DeliveryAckStatus::Delivered,
+            detail: None,
+        };
+        assert_eq!(
+            chart.log_identity(),
+            "alert_id=\"rule|BITFINEX|tBTCUSD|1h|123\""
+        );
+        let failure = SendFailure::Telegram(teloxide::RequestError::Api(
+            teloxide::ApiError::Unknown("private-fixture".into()),
+        ));
+        assert_eq!(failure.diagnostic(), "unknown_api_error");
+        let invalid =
+            br#"["ok","send_message",{"text":"secret-case","chat_id":"private-fixture"}]"#;
+        let error = parse_command(invalid).unwrap_err();
+        assert!(
+            error.contains("send_message")
+                && !error.contains("fixture")
+                && !error.contains("secret-case")
+        );
     }
 
     #[test]

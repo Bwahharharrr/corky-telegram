@@ -67,21 +67,29 @@ impl DeliveryReceiptStore {
                 if size == 0 {
                     break;
                 }
-                if !line.ends_with(b"\n") {
-                    file.set_len(offset)?;
+                let terminated = line.ends_with(b"\n");
+                if terminated && line.iter().all(u8::is_ascii_whitespace) {
+                    offset += size as u64;
+                    continue;
+                }
+                let receipt: DeliveryReceipt = match serde_json::from_slice(&line) {
+                    Ok(receipt) => receipt,
+                    Err(_) if !terminated => {
+                        file.set_len(offset)?;
+                        file.sync_data()?;
+                        break;
+                    }
+                    Err(error) => return Err(format!("invalid receipt in {} at byte {offset}: {error}", path.display()).into()),
+                };
+                insert.execute(params![receipt.delivery_id, i64::try_from(offset)?])?;
+                offset += size as u64;
+                if !terminated {
+                    // Telegram already accepted this delivery. Finish the separator before appending another receipt.
+                    (&file).write_all(b"\n")?;
                     file.sync_data()?;
+                    offset += 1;
                     break;
                 }
-                if !line.iter().all(u8::is_ascii_whitespace) {
-                    let receipt: DeliveryReceipt = serde_json::from_slice(&line).map_err(|e| {
-                        format!(
-                            "invalid receipt in {} at byte {offset}: {e}",
-                            path.display()
-                        )
-                    })?;
-                    insert.execute(params![receipt.delivery_id, i64::try_from(offset)?])?;
-                }
-                offset += size as u64;
             }
         }
         tx.commit()?;
@@ -172,6 +180,99 @@ impl DeliveryReceiptStore {
 mod tests {
     use super::*;
     use std::time::SystemTime;
+
+    #[test]
+    fn a_complete_photo_receipt_survives_a_crash_before_the_final_newline() {
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "corky-photo-receipt-{}-{nonce}",
+            std::process::id()
+        ));
+        let photo = DeliveryReceipt {
+            delivery_id: "closed-bar-photo".into(),
+            chat_id: 7,
+            text: "Blue → yellow o\n1h".into(),
+            delivered_at_ms: 42,
+            image_filename: Some("chart.png".into()),
+            telegram_message_id: Some(101),
+        };
+        let before = serde_json::to_vec(&photo).unwrap();
+        fs::write(&path, &before).unwrap();
+        for _ in 0..2 {
+            let mut store = DeliveryReceiptStore::open(path.clone()).unwrap();
+            assert_eq!(
+                store
+                    .matching(&photo.delivery_id, 7, &photo.text, Some("chart.png"))
+                    .unwrap(),
+                Some(true)
+            );
+            assert_eq!(
+                store
+                    .matching(&photo.delivery_id, 8, &photo.text, Some("chart.png"))
+                    .unwrap(),
+                Some(false)
+            );
+        }
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            [before.as_slice(), b"\n"].concat()
+        );
+        {
+            let mut recovered = DeliveryReceiptStore::open(path.clone()).unwrap();
+            recovered.record(DeliveryReceipt {
+                delivery_id: "next".into(), chat_id: 7, text: "next close".into(),
+                delivered_at_ms: 43, image_filename: None, telegram_message_id: None,
+            }).unwrap();
+        }
+        let mut reopened = DeliveryReceiptStore::open(path.clone()).unwrap();
+        assert_eq!(reopened.matching("next", 7, "next close", None).unwrap(), Some(true));
+        assert_eq!(reopened.matching(&photo.delivery_id, 7, &photo.text, Some("chart.png")).unwrap(), Some(true));
+        drop(reopened);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn every_incomplete_photo_tail_preserves_the_earlier_receipt_and_the_next_append() {
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("corky-cut-receipt-{}-{nonce}", std::process::id()));
+        let receipt = |id: &str| DeliveryReceipt {
+            delivery_id: id.into(),
+            chat_id: 42,
+            text: "🔵 → 🟡\nBTC".into(),
+            delivered_at_ms: 7,
+            image_filename: Some("candle.png".into()),
+            telegram_message_id: Some(31),
+        };
+        let first = receipt("before");
+        let mut prefix = serde_json::to_vec(&first).unwrap();
+        prefix.push(b'\n');
+        let tail = serde_json::to_vec(&receipt("cut")).unwrap();
+        for n in 0..tail.len() {
+            let mut initial = prefix.clone();
+            initial.extend_from_slice(&tail[..n]);
+            fs::write(&path, initial).unwrap();
+            let mut store = DeliveryReceiptStore::open(path.clone()).unwrap();
+            let matches = |s: &mut DeliveryReceiptStore, id: &str| {
+                s.matching(id, 42, &first.text, Some("candle.png")).unwrap()
+            };
+            assert_eq!(matches(&mut store, "before"), Some(true), "cut at byte {n}");
+            assert_eq!(matches(&mut store, "cut"), None, "cut at byte {n}");
+            store.record(receipt("after")).unwrap();
+            drop(store);
+            let mut restart = DeliveryReceiptStore::open(path.clone()).unwrap();
+            assert_eq!(matches(&mut restart, "before"), Some(true));
+            assert_eq!(matches(&mut restart, "after"), Some(true));
+            assert_eq!(matches(&mut restart, "cut"), None);
+        }
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn failed_append_is_retried_before_sending_again() {
